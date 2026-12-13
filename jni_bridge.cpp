@@ -326,7 +326,8 @@ public:
         _setRaw("distortion_on",   0.0f);
         _setRaw("phaser_on",       0.0f);
         _setRaw("flanger_on",      0.0f);
-        _setRaw("equalizer_on",    0.0f);
+        _setRaw("eq_on",           0.0f);   // el control de Vital es "eq_on" ("equalizer_on" no existe)
+        _setRaw("filter_fx_on",    0.0f);
         _setRaw("pitch_bend_range", 2.0f);
 
         // Anti-click & linear envelope defaults (Serum 2 / mapping.py lines 44-48 & 691)

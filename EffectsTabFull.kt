@@ -1,7 +1,9 @@
 package com.vitalsynth
 
+import androidx.compose.foundation.Canvas
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
+import androidx.compose.foundation.gestures.detectDragGestures
 import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
@@ -24,21 +26,30 @@ import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.rememberUpdatedState
 import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.alpha
 import androidx.compose.ui.draw.clip
+import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.Path
+import androidx.compose.ui.graphics.drawscope.Stroke
+import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.dp
 import java.util.Locale
 import kotlin.math.abs
+import kotlin.math.floor
+import kotlin.math.ln
 import kotlin.math.max
 import kotlin.math.min
+import kotlin.math.pow
+import kotlin.math.sqrt
 
 /* ═════════════════════════════════════════════════════════════════════
  *  EffectsTabFull.kt — port 1:1 de la pestaña EFFECTS de iOS
@@ -47,6 +58,10 @@ import kotlin.math.min
  *    · AUEffectsExtraPanel (VitalAUComponents.swift): DELAY TEMPO, FLANGER / PHASER,
  *      COMPRESSOR MODE y DISTORTION FILTER
  *  + tarjeta independiente "OTT" (compresor multibanda de Vital en modo OTT).
+ *
+ *  Datos tomados del código fuente de Vital (src.zip): synth_strings.h (nombres), synth_parameters.cpp
+ *  (rangos / escalas / unidades), distortion.h/.cpp (curva de transferencia), shaders.cpp
+ *  (kDigitalFilterResponseVertexShader) y las secciones *_section.cpp (controles y etiquetas).
  *
  *  Uso (MainActivity, pestaña EFFECTS, dentro de CompositionLocalProvider(LocalSynth …)):
  *      1 -> EffectsTabFull()
@@ -76,48 +91,144 @@ private val FX_ALL_MASK = (1 shl VitalEffectID.values().size) - 1
 private val fxTempoNames = listOf(
     "FRZ", "32/1", "16/1", "8/1", "4/1", "2/1", "1/1", "1/2", "1/4", "1/8", "1/16", "1/32", "1/64",
 )
-private val fxDistortionFilterOrderNames = listOf("OFF", "PRE", "POST")
-private val fxCompressorModeNames = listOf("MULTIBAND", "LOW", "HIGH", "SINGLE")
+// strings::kDistortionFilterOrderNames / kCompressorBandShortNames / kDistortionTypeShortNames / ...
+private val fxDistortionFilterOrderNames = listOf("NONE", "PRE", "POST")
+private val fxCompressorModeNames = listOf("MULTIBAND", "LOW BAND", "HIGH BAND", "SINGLE")
+private val fxDistortionTypeNames = listOf(
+    "SOFT CLIP", "HARD CLIP", "LIN FOLD", "SINE FOLD", "BIT CRUSH", "DOWN SAMP",
+    "TUBE", "DIODE 1", "DIODE 2", "ZERO-SQR", "ASYM", "POWER", "RECTIFY",
+)
+private val fxDelayStyleNames = listOf("MONO", "STEREO", "PING PONG", "MID PING PONG")
+private val fxSyncNames = listOf("SECONDS", "TEMPO", "DOTTED", "TRIPLETS") // kFrequencySyncNames (0..3)
+private val fxFilterModelNames = listOf("ANALOG", "DIRTY", "LADDER", "DIGITAL", "DIODE", "FORMANT", "COMB", "PHASER")
+private val fxFilterStyleNames = listOf("12DB", "24DB", "NOTCH BLEND", "NOTCH SPREAD", "B/P/N")
+private val fxDiodeStyleNames = listOf("LOW SHELF", "LOW CUT")
+private val fxCombStyleNames = listOf(
+    "LOW HIGH COMB", "LOW HIGH FLANGE+", "LOW HIGH FLANGE-",
+    "BAND SPREAD COMB", "BAND SPREAD FLANGE+", "BAND SPREAD FLANGE-",
+)
+private val fxEqLowModeNames = listOf("SHELF", "HIGH PASS")
+private val fxEqBandModeNames = listOf("SHELF", "NOTCH")
+private val fxEqHighModeNames = listOf("SHELF", "LOW PASS")
+private val fxReverbModeNames = listOf("HALL", "PLATE")
+private val fxReverbColorNames = listOf("1970s", "1980s", "NOW")
+
+/** getNumStyles() de filter_section.cpp. */
+private fun fxFilterStyleCount(model: Int): Int = when (model) {
+    0, 1, 2, 3 -> 5
+    4 -> 2
+    5 -> 2
+    6 -> 6
+    7 -> 2
+    else -> 0
+}
+
+/** getStyleName() de filter_section.cpp. */
+private fun fxFilterStyleName(model: Int, style: Int): String = when (model) {
+    0, 1, 2, 3 -> fxFilterStyleNames.getOrElse(style) { "" }
+    4 -> fxDiodeStyleNames.getOrElse(style) { "" }
+    5 -> if (style == 2) "THE MOUTH" else if (style == 1) "AIUO" else "AOIE"
+    6 -> fxCombStyleNames.getOrElse(style) { "" }
+    7 -> if (style != 0) "NEGATIVE" else "POSITIVE"
+    else -> ""
+}
 
 // ───────────────────────── Especificación de parámetros (UI 0..1 ↔ valor del motor) ─────────────────────────
 
-private class FxSpec(val name: String, val lo: Float, val hi: Float, val def: Float)
+private enum class FxScale { LIN, QUAD, EXP }
+
+/**
+ * lo/hi/def  : rango del motor (ValueDetails min/max) y valor por defecto de UI (0..1).
+ * scale/units/mult/invert/hz : cómo muestra Vital el valor (SynthSlider::getAdjustedValue + display_units).
+ *   hz = true -> visualización alternativa en Hz de los cutoffs en semitonos (setSliderHasHzAlternateDisplay).
+ */
+private class FxSpec(
+    val name: String, val lo: Float, val hi: Float, val def: Float,
+    val scale: FxScale = FxScale.LIN,
+    val units: String = "",
+    val mult: Float = 1f,
+    val invert: Boolean = false,
+    val hz: Boolean = false,
+)
 
 private val FX_SPECS: Map<String, FxSpec> = listOf(
-    FxSpec("chorus_dry_wet", 0f, 1f, 0f),
-    FxSpec("chorus_feedback", -0.95f, 0.95f, 0.5f),
-    FxSpec("chorus_mod_depth", 0f, 1f, 0.5f),
-    FxSpec("chorus_frequency", -6f, 3f, 0.333f),
+    // CHORUS
+    FxSpec("chorus_dry_wet", 0f, 1f, 0f, units = "%", mult = 100f),
+    FxSpec("chorus_feedback", -0.95f, 0.95f, 0.5f, units = "%", mult = 100f),
+    FxSpec("chorus_mod_depth", 0f, 1f, 0.5f, units = "%", mult = 100f),
+    FxSpec("chorus_frequency", -6f, 3f, 0.333f, FxScale.EXP, " secs", invert = true),
+    FxSpec("chorus_cutoff", 8f, 136f, 0.40625f),
+    FxSpec("chorus_spread", 0f, 1f, 1f),
+    FxSpec("chorus_delay_1", -10f, -5.64386f, 0.229556f, FxScale.EXP, "ms", 1000f),
+    FxSpec("chorus_delay_2", -10f, -5.64386f, 0.688667f, FxScale.EXP, " ms", 1000f),
+    // COMPRESSOR
     FxSpec("compressor_mix", 0f, 1f, 1f),
-    FxSpec("compressor_attack", 0f, 1f, 0.5f),
-    FxSpec("compressor_release", 0f, 1f, 0.5f),
-    FxSpec("delay_dry_wet", 0f, 1f, 0f),
-    FxSpec("delay_feedback", -1f, 1f, 0.5f),
-    FxSpec("delay_frequency", -2f, 9f, 0.3636f),
+    FxSpec("compressor_attack", 0f, 1f, 0.5f, units = "%", mult = 100f),
+    FxSpec("compressor_release", 0f, 1f, 0.5f, units = "%", mult = 100f),
+    // DELAY
+    FxSpec("delay_dry_wet", 0f, 1f, 0f, units = "%", mult = 100f),
+    FxSpec("delay_feedback", -1f, 1f, 0.5f, units = "%", mult = 100f),
+    FxSpec("delay_frequency", -2f, 9f, 0.3636f, FxScale.EXP, " secs", invert = true),
+    FxSpec("delay_aux_frequency", -2f, 9f, 0.3636f, FxScale.EXP, " secs", invert = true),
+    FxSpec("delay_filter_cutoff", 8f, 136f, 0.40625f),
+    FxSpec("delay_filter_spread", 0f, 1f, 1f),
+    // DISTORTION
     FxSpec("distortion_mix", 0f, 1f, 0f),
-    FxSpec("distortion_drive", -30f, 30f, 0.5f),
-    FxSpec("eq_low_gain", -15f, 15f, 0.5f),
-    FxSpec("eq_band_gain", -15f, 15f, 0.5f),
-    FxSpec("eq_high_gain", -15f, 15f, 0.5f),
-    FxSpec("filter_fx_cutoff", 8f, 136f, 0.40625f),
-    FxSpec("filter_fx_resonance", 0f, 1f, 0.5f),
-    FxSpec("flanger_dry_wet", 0f, 1f, 0f),
-    FxSpec("flanger_feedback", -1f, 1f, 0.5f),
-    FxSpec("flanger_mod_depth", 0f, 1f, 0.5f),
-    FxSpec("flanger_center", 8f, 136f, 0.4375f),
-    FxSpec("flanger_frequency", -5f, 2f, 1f),
-    FxSpec("phaser_dry_wet", 0f, 1f, 0f),
-    FxSpec("phaser_feedback", 0f, 1f, 0.5f),
-    FxSpec("phaser_center", 8f, 136f, 0.5625f),
-    FxSpec("phaser_mod_depth", 0f, 48f, 0.5f),
-    FxSpec("phaser_frequency", -5f, 2f, 2f / 7f),
-    FxSpec("reverb_dry_wet", 0f, 1f, 0f),
-    FxSpec("reverb_size", 0f, 1f, 0.5f),
-    FxSpec("reverb_decay_time", -6f, 6f, 0.5f),
-    FxSpec("reverb_chorus_amount", 0f, 1f, 0.2236f),
-    FxSpec("distortion_filter_cutoff", 8f, 136f, 0.5625f),
-    FxSpec("distortion_filter_resonance", 0f, 1f, 0.5f),
+    FxSpec("distortion_drive", -30f, 30f, 0.5f, units = " dB"),
+    FxSpec("distortion_filter_cutoff", 8f, 136f, 0.5625f, hz = true),
+    FxSpec("distortion_filter_resonance", 0f, 1f, 0.5f, units = "%", mult = 100f),
     FxSpec("distortion_filter_blend", 0f, 2f, 0f),
+    // EQ
+    FxSpec("eq_low_cutoff", 8f, 136f, 0.25f, hz = true),
+    FxSpec("eq_low_gain", -15f, 15f, 0.5f, units = " dB"),
+    FxSpec("eq_low_resonance", 0f, 1f, 0.3163f, FxScale.QUAD, "%", 100f),
+    FxSpec("eq_band_cutoff", 8f, 136f, 0.5625f, hz = true),
+    FxSpec("eq_band_gain", -15f, 15f, 0.5f, units = " dB"),
+    FxSpec("eq_band_resonance", 0f, 1f, 0.4473f, FxScale.QUAD, "", 100f),
+    FxSpec("eq_high_cutoff", 8f, 136f, 0.71875f, hz = true),
+    FxSpec("eq_high_gain", -15f, 15f, 0.5f, units = " dB"),
+    FxSpec("eq_high_resonance", 0f, 1f, 0.3163f, FxScale.QUAD, "", 100f),
+    // FILTER FX (filter_fx_* = grupo "fx" de filter_parameter_list)
+    FxSpec("filter_fx_mix", 0f, 1f, 1f, units = "%", mult = 100f),
+    FxSpec("filter_fx_cutoff", 8f, 136f, 0.40625f, hz = true),
+    FxSpec("filter_fx_resonance", 0f, 1f, 0.5f, units = "%", mult = 100f),
+    FxSpec("filter_fx_drive", 0f, 20f, 0f, units = "dB"),
+    FxSpec("filter_fx_blend", 0f, 2f, 0f),
+    FxSpec("filter_fx_blend_transpose", 0f, 84f, 0.5f, units = " semitones"),
+    FxSpec("filter_fx_keytrack", -1f, 1f, 0.5f, units = "%", mult = 100f),
+    FxSpec("filter_fx_formant_x", 0f, 1f, 0.5f),
+    FxSpec("filter_fx_formant_y", 0f, 1f, 0.5f),
+    FxSpec("filter_fx_formant_transpose", -12f, 12f, 0.5f),
+    FxSpec("filter_fx_formant_resonance", 0.3f, 1f, 0.785714f, units = "%", mult = 100f),
+    FxSpec("filter_fx_formant_spread", -1f, 1f, 0.5f, units = "%", mult = 100f),
+    // FLANGER  (flanger_dry_wet: rango real de Vital 0..0.5, se muestra x200 = 0..100 %)
+    FxSpec("flanger_dry_wet", 0f, 0.5f, 0f, units = "%", mult = 200f),
+    FxSpec("flanger_feedback", -1f, 1f, 0.5f, units = "%", mult = 100f),
+    FxSpec("flanger_mod_depth", 0f, 1f, 0.5f, units = "%", mult = 100f),
+    FxSpec("flanger_center", 8f, 136f, 0.4375f, hz = true),
+    FxSpec("flanger_frequency", -5f, 2f, 1f, FxScale.EXP, " secs", invert = true),
+    FxSpec("flanger_phase_offset", 0f, 1f, 1f / 3f, mult = 360f),
+    // PHASER
+    FxSpec("phaser_dry_wet", 0f, 1f, 0f, units = "%", mult = 100f),
+    FxSpec("phaser_feedback", 0f, 1f, 0.5f, units = "%", mult = 100f),
+    FxSpec("phaser_center", 8f, 136f, 0.5625f, hz = true),
+    FxSpec("phaser_mod_depth", 0f, 48f, 0.5f, units = " semitones"),
+    FxSpec("phaser_frequency", -5f, 2f, 2f / 7f, FxScale.EXP, " secs", invert = true),
+    FxSpec("phaser_blend", 0f, 2f, 0.5f),
+    FxSpec("phaser_phase_offset", 0f, 1f, 1f / 3f, mult = 360f),
+    // REVERB
+    FxSpec("reverb_dry_wet", 0f, 1f, 0f, units = "%", mult = 100f),
+    FxSpec("reverb_size", 0f, 1f, 0.5f, units = "%", mult = 100f),
+    FxSpec("reverb_decay_time", -6f, 6f, 0.5f, FxScale.EXP, " secs"),
+    FxSpec("reverb_chorus_amount", 0f, 1f, 0.2236f, FxScale.QUAD, "%", 100f),
+    FxSpec("reverb_chorus_frequency", -8f, 3f, 6f / 11f, FxScale.EXP, " Hz"),
+    FxSpec("reverb_delay", 0f, 0.3f, 0f, units = " secs"),
+    FxSpec("reverb_pre_low_cutoff", 0f, 128f, 0f, hz = true),
+    FxSpec("reverb_pre_high_cutoff", 0f, 128f, 110f / 128f, hz = true),
+    FxSpec("reverb_low_shelf_cutoff", 0f, 128f, 0f, hz = true),
+    FxSpec("reverb_low_shelf_gain", -6f, 0f, 1f, units = " dB"),
+    FxSpec("reverb_high_shelf_cutoff", 0f, 128f, 90f / 128f, hz = true),
+    FxSpec("reverb_high_shelf_gain", -6f, 0f, 5f / 6f, units = " dB"),
 ).associateBy { it.name }
 
 /** Parámetros enteros / interruptores que se copian tal cual desde el motor. */
@@ -126,6 +237,11 @@ private val FX_INT_PARAMS = listOf(
     "flanger_on", "phaser_on", "reverb_on",
     "compressor_enabled_bands", "distortion_type", "distortion_filter_order",
     "delay_tempo", "delay_aux_tempo",
+    "delay_style", "delay_sync", "delay_aux_sync",
+    "chorus_sync", "chorus_tempo", "chorus_voices",
+    "flanger_sync", "flanger_tempo", "phaser_sync", "phaser_tempo",
+    "eq_low_mode", "eq_band_mode", "eq_high_mode",
+    "filter_fx_model", "filter_fx_style",
 )
 
 private val COMP_BANDS = listOf("low", "band", "high")
@@ -177,8 +293,7 @@ private fun SynthState.fxOrder(): List<Int> = decodeFxOrder(f("effect_chain_orde
 private fun SynthState.fxEnabled(fx: VitalEffectID): Boolean = b(fx.onParam)
 
 private fun SynthState.setFxEnabled(fx: VitalEffectID, on: Boolean) {
-    setB(fx.onParam, on)
-    if (fx == VitalEffectID.EQ) setB("equalizer_on", on)
+    setB(fx.onParam, on) // EQ usa "eq_on" (no existe ningún parámetro "equalizer_on" en Vital)
 }
 
 private fun SynthState.moveFx(idx: Int, delta: Int) {
@@ -203,7 +318,6 @@ private fun SynthState.seedFxFromEngine() {
         setUi(spec.name, ((raw - spec.lo) / (spec.hi - spec.lo)).coerceIn(0f, 1f))
     }
     for (name in FX_INT_PARAMS) setUi(name, e.getParam(name))
-    setUi("equalizer_on", e.getParam("eq_on"))
     for (band in COMP_BANDS) {
         for (suffix in listOf("upper_threshold", "upper_ratio", "lower_threshold", "lower_ratio", "gain")) {
             val key = "compressor_${band}_$suffix"
@@ -549,6 +663,46 @@ private fun FxDetailSection(fx: VitalEffectID, onClose: () -> Unit) {
     }
 }
 
+// ───────────────────────── Valores mostrados (SynthSlider::getAdjustedValue / formatValue) ─────────────────────────
+
+/** formatValue de Vital: 5 decimales, se recorta a 5 caracteres (6 si es negativo) y se quita un '.' final. */
+private fun fxFormat(value: Float, units: String): String {
+    var s = String.format(Locale.US, "%.5f", value)
+    val limit = if (s.startsWith("-")) 6 else 5
+    if (s.length > limit) s = s.substring(0, limit)
+    if (s.endsWith(".")) s = s.dropLast(1)
+    return s + units
+}
+
+/** Valor real que Vital muestra para un valor de UI 0..1 (escala, inversión, multiplicador, Hz alterno). */
+private fun fxDisplayValue(spec: FxSpec, ui: Float): Float {
+    val raw = spec.lo + ui.coerceIn(0f, 1f) * (spec.hi - spec.lo)
+    if (spec.hz) return 8.1757989156f * 2f.pow(raw / 12f) // kMidi0Frequency * 2^(semitonos / 12)
+    var v = when (spec.scale) {
+        FxScale.QUAD -> raw * raw
+        FxScale.EXP -> 2f.pow(raw)
+        FxScale.LIN -> raw
+    }
+    if (spec.invert) v = 1f / v
+    return v * spec.mult
+}
+
+private fun fxText(spec: FxSpec, ui: Float): String =
+    fxFormat(fxDisplayValue(spec, ui), if (spec.hz) " Hz" else spec.units)
+
+/** Nombre de tempo (strings::kSyncedFrequencyNames); Vital marca dotted / triplets con un icono, aquí con sufijo. */
+private fun fxTempoText(sync: Int, tempo: Int): String =
+    fxTempoNames.getOrElse(tempo) { "?" } + when (sync) { 2 -> "."; 3 -> "T"; else -> "" }
+
+private fun fxHzToMidi(hz: Float): Float = 12f * ln(hz / 8.1757989156f) / ln(2f)
+
+/** Escribe un valor RAW del motor en un parámetro con FxSpec (guarda su valor de UI normalizado). */
+private fun SynthState.setFx(param: String, raw: Float) {
+    val spec = FX_SPECS.getValue(param)
+    val ui = ((raw - spec.lo) / (spec.hi - spec.lo)).coerceIn(0f, 1f)
+    setF(param, ui, spec.lo + ui * (spec.hi - spec.lo))
+}
+
 // ───────────────────────── Perillas de cada efecto ─────────────────────────
 
 /** Perilla de un parámetro de FX con su especificación (rango, valor por defecto) y auto-encendido opcional. */
@@ -564,9 +718,10 @@ private fun FxKnob(
 ) {
     val synth = LocalSynth.current
     val spec = FX_SPECS.getValue(param)
+    val value = synth.f(param, spec.def)
     VitalKnob(
         label = label,
-        value = synth.f(param, spec.def),
+        value = value,
         onValueChange = { v ->
             val ui = v.coerceIn(0f, 1f)
             if (syncOff != null) synth.setB(syncOff, false)
@@ -576,7 +731,73 @@ private fun FxKnob(
         size = size,
         color = color,
         modDestination = modDest,
+        valueText = fxText(spec, value),
+        showsValue = true,
     )
+}
+
+/**
+ * Perilla FREQUENCY con sincronización (TempoSelector de Vital): en SECONDS ajusta `<fx>_frequency`,
+ * en TEMPO / DOTTED / TRIPLETS ajusta `<fx>_tempo` y muestra la división (1/4, 1/8 …).
+ */
+@Composable
+private fun FxFreqKnob(
+    label: String,
+    freqParam: String,
+    syncParam: String,
+    tempoParam: String,
+    tempoMin: Int,
+    tempoMax: Int,
+    tempoDef: Int,
+    color: Color,
+    size: Dp = 40.dp,
+) {
+    val synth = LocalSynth.current
+    val sync = synth.i(syncParam, 1).coerceIn(0, 3)
+    if (sync == 0) {
+        FxKnob(label, freqParam, color, size)
+    } else {
+        val tempo = synth.i(tempoParam, tempoDef).coerceIn(tempoMin, tempoMax)
+        val span = max(1, tempoMax - tempoMin)
+        VitalKnob(
+            label = label,
+            value = (tempo - tempoMin) / span.toFloat(),
+            onValueChange = { v ->
+                synth.setI(tempoParam, tempoMin + (v.coerceIn(0f, 1f) * span + 0.5f).toInt())
+            },
+            size = size,
+            color = color,
+            valueText = fxTempoText(sync, tempo),
+            showsValue = true,
+        )
+    }
+}
+
+@Composable
+private fun FxChipRow(label: String?, names: List<String>, selected: Int, color: Color, onSelect: (Int) -> Unit) {
+    Row(
+        Modifier.horizontalScroll(rememberScrollState()),
+        verticalAlignment = Alignment.CenterVertically,
+        horizontalArrangement = Arrangement.spacedBy(3.dp),
+    ) {
+        if (label != null) Txt(label, size = 8f, color = VC.labelText, modifier = Modifier.padding(end = 4.dp))
+        names.forEachIndexed { idx, name ->
+            Chip(name, selected = selected == idx, selectedBg = color, size = 9f, padH = 8.dp, padV = 6.dp) {
+                onSelect(idx)
+            }
+        }
+    }
+}
+
+@Composable
+private fun FxSyncChips(syncParam: String, color: Color) {
+    val synth = LocalSynth.current
+    FxChipRow("SYNC", fxSyncNames, synth.i(syncParam, 1).coerceIn(0, 3), color) { synth.setI(syncParam, it) }
+}
+
+@Composable
+private fun FxSubHeader(text: String, color: Color) {
+    Txt(text, size = 9f, color = color, letterSpacing = 1f, modifier = Modifier.padding(top = 2.dp))
 }
 
 @Composable
@@ -589,70 +810,494 @@ private fun KnobRow(content: @Composable () -> Unit) {
 }
 
 @Composable
+private fun FxColumn(content: @Composable () -> Unit) {
+    Column(Modifier.fillMaxWidth(), verticalArrangement = Arrangement.spacedBy(10.dp)) { content() }
+}
+
+@Composable
 private fun FxKnobs(fx: VitalEffectID) {
     val c = fx.color
     when (fx) {
-        VitalEffectID.CHORUS -> KnobRow {
-            FxKnob("MIX", "chorus_dry_wet", c, autoOn = "chorus_on")
-            FxKnob("FDBK", "chorus_feedback", c)
-            FxKnob("DEPTH", "chorus_mod_depth", c)
-            FxKnob("FREQ", "chorus_frequency", c)
-        }
+        VitalEffectID.CHORUS -> ChorusControls(c)
         VitalEffectID.COMPRESSOR -> CompressorControls(fx)
-        VitalEffectID.DELAY -> KnobRow {
-            FxKnob("MIX", "delay_dry_wet", c, autoOn = "delay_on")
-            FxKnob("FDBK", "delay_feedback", c)
-            FxKnob("FREQ", "delay_frequency", c)
+        VitalEffectID.DELAY -> DelayControls(c)
+        VitalEffectID.DISTORTION -> DistortionControls(fx)
+        VitalEffectID.EQ -> EqControls(c)
+        VitalEffectID.FILTER_FX -> FilterFxControls(c)
+        VitalEffectID.FLANGER -> FlangerControls(c)
+        VitalEffectID.PHASER -> PhaserControls(c)
+        VitalEffectID.REVERB -> ReverbControls(c)
+    }
+}
+
+// ───────────────────────── CHORUS (chorus_section.cpp) ─────────────────────────
+
+@Composable
+private fun ChorusControls(c: Color) {
+    val synth = LocalSynth.current
+    val voices = synth.i("chorus_voices", 4).coerceIn(1, 4)
+    FxColumn {
+        KnobRow {
+            FxKnob("MIX", "chorus_dry_wet", c, autoOn = "chorus_on")
+            FxKnob("FEEDBACK", "chorus_feedback", c)
+            FxKnob("DEPTH", "chorus_mod_depth", c)
+            FxFreqKnob("FREQUENCY", "chorus_frequency", "chorus_sync", "chorus_tempo", 0, 10, 4, c)
         }
-        VitalEffectID.DISTORTION -> {
-            val synth = LocalSynth.current
-            val type = synth.i("distortion_type")
+        FxSyncChips("chorus_sync", c)
+        KnobRow {
+            FxKnob("DELAY 1", "chorus_delay_1", c)
+            FxKnob("DELAY 2", "chorus_delay_2", c)
+            FxKnob("CUTOFF", "chorus_cutoff", c)
+            FxKnob("SPREAD", "chorus_spread", c)
+        }
+        // chorus_voices va de 1 a 4 y Vital dibuja 4 voces por unidad (poly_float::kSize)
+        FxChipRow("VOICES", (1..4).map { "${it * 4}" }, voices - 1, c) { synth.setI("chorus_voices", it + 1) }
+    }
+}
+
+// ───────────────────────── DELAY (delay_section.cpp) ─────────────────────────
+
+@Composable
+private fun DelayControls(c: Color) {
+    val synth = LocalSynth.current
+    val style = synth.i("delay_style").coerceIn(0, 3)
+    FxColumn {
+        FxChipRow("MODE", fxDelayStyleNames, style, c) { synth.setI("delay_style", it) }
+        KnobRow {
+            FxKnob("MIX", "delay_dry_wet", c, autoOn = "delay_on")
+            FxKnob("FEEDBACK", "delay_feedback", c)
+            FxFreqKnob("FREQUENCY", "delay_frequency", "delay_sync", "delay_tempo", 4, 12, 9, c)
+        }
+        FxSyncChips("delay_sync", c)
+        if (style != 0) { // el canal AUX solo existe en los modos estéreo
             KnobRow {
-                FxKnob("MIX", "distortion_mix", c, autoOn = "distortion_on")
-                FxKnob("DRIVE", "distortion_drive", c)
-                Column(horizontalAlignment = Alignment.CenterHorizontally, verticalArrangement = Arrangement.spacedBy(4.dp)) {
-                    Txt("TYPE", size = 8f, color = VC.labelText)
-                    Row(horizontalArrangement = Arrangement.spacedBy(2.dp)) {
-                        for (t in 0 until 5) {
-                            Box(
-                                Modifier
-                                    .size(22.dp)
-                                    .clip(RoundedCornerShape(3.dp))
-                                    .background(if (type == t) c else VC.bodyHeading)
-                                    .tap { synth.setI("distortion_type", t) },
-                                contentAlignment = Alignment.Center,
-                            ) { Txt("${t + 1}", size = 9f, color = if (type == t) Color.Black else VC.labelText) }
-                        }
-                    }
+                FxFreqKnob("FREQUENCY 2", "delay_aux_frequency", "delay_aux_sync", "delay_aux_tempo", 4, 12, 9, c)
+            }
+            FxSyncChips("delay_aux_sync", c)
+        }
+        KnobRow {
+            FxKnob("CUTOFF", "delay_filter_cutoff", c)
+            FxKnob("SPREAD", "delay_filter_spread", c)
+            Spacer(Modifier.width(40.dp))
+        }
+    }
+}
+
+// ───────────────────────── FLANGER / PHASER ─────────────────────────
+
+@Composable
+private fun FlangerControls(c: Color) {
+    FxColumn {
+        KnobRow {
+            FxKnob("MIX", "flanger_dry_wet", c, autoOn = "flanger_on")
+            FxKnob("FEEDBACK", "flanger_feedback", c)
+            FxKnob("DEPTH", "flanger_mod_depth", c)
+            FxKnob("CENTER", "flanger_center", c)
+        }
+        KnobRow {
+            FxFreqKnob("FREQUENCY", "flanger_frequency", "flanger_sync", "flanger_tempo", 0, 10, 4, c)
+            FxKnob("OFFSET", "flanger_phase_offset", c)
+            Spacer(Modifier.width(40.dp))
+            Spacer(Modifier.width(40.dp))
+        }
+        FxSyncChips("flanger_sync", c)
+    }
+}
+
+@Composable
+private fun PhaserControls(c: Color) {
+    FxColumn {
+        KnobRow {
+            FxKnob("MIX", "phaser_dry_wet", c, autoOn = "phaser_on")
+            FxKnob("FEEDBACK", "phaser_feedback", c)
+            FxKnob("CENTER", "phaser_center", c)
+            FxKnob("DEPTH", "phaser_mod_depth", c)
+        }
+        KnobRow {
+            FxFreqKnob("FREQUENCY", "phaser_frequency", "phaser_sync", "phaser_tempo", 0, 10, 3, c)
+            FxKnob("BLEND", "phaser_blend", c)
+            FxKnob("OFFSET", "phaser_phase_offset", c)
+            Spacer(Modifier.width(40.dp))
+        }
+        FxSyncChips("phaser_sync", c)
+    }
+}
+
+// ───────────────────────── EQ (equalizer_section.cpp) ─────────────────────────
+
+@Composable
+private fun EqBandControls(title: String, key: String, modes: List<String>, color: Color) {
+    val synth = LocalSynth.current
+    val modeParam = "eq_${key}_mode"
+    Column(Modifier.fillMaxWidth(), verticalArrangement = Arrangement.spacedBy(6.dp)) {
+        Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(3.dp)) {
+            Txt(title, size = 9f, color = VC.bodyText, letterSpacing = 1f, modifier = Modifier.padding(end = 6.dp))
+            modes.forEachIndexed { idx, name ->
+                Chip(name, selected = synth.i(modeParam) == idx, selectedBg = color, size = 9f, padH = 8.dp, padV = 5.dp) {
+                    synth.setI(modeParam, idx)
                 }
             }
         }
-        VitalEffectID.EQ -> KnobRow {
-            FxKnob("LOW", "eq_low_gain", c)
-            FxKnob("MID", "eq_band_gain", c)
-            FxKnob("HIGH", "eq_high_gain", c)
+        KnobRow {
+            FxKnob("CUTOFF", "eq_${key}_cutoff", color)
+            FxKnob("RESONANCE", "eq_${key}_resonance", color)
+            FxKnob("GAIN", "eq_${key}_gain", color)
+            Spacer(Modifier.width(40.dp))
         }
-        VitalEffectID.FILTER_FX -> KnobRow {
-            FxKnob("CUTOFF", "filter_fx_cutoff", c)
-            FxKnob("RES", "filter_fx_resonance", c)
+    }
+}
+
+@Composable
+private fun EqControls(c: Color) {
+    FxColumn {
+        EqBandControls("LOW", "low", fxEqLowModeNames, c)
+        EqBandControls("BAND", "band", fxEqBandModeNames, c)
+        EqBandControls("HIGH", "high", fxEqHighModeNames, c)
+    }
+}
+
+// ───────────────────────── FILTER FX (filter_section.cpp, grupo "fx") ─────────────────────────
+
+@Composable
+private fun FilterFxControls(c: Color) {
+    val synth = LocalSynth.current
+    val model = synth.i("filter_fx_model").coerceIn(0, fxFilterModelNames.size - 1)
+    val count = fxFilterStyleCount(model)
+    val style = synth.i("filter_fx_style").coerceIn(0, max(0, count - 1))
+    FxColumn {
+        FxChipRow("MODEL", fxFilterModelNames, model, c) { m ->
+            synth.setI("filter_fx_model", m)
+            if (synth.i("filter_fx_style") >= fxFilterStyleCount(m)) synth.setI("filter_fx_style", 0)
         }
-        VitalEffectID.FLANGER -> KnobRow {
-            FxKnob("MIX", "flanger_dry_wet", c, autoOn = "flanger_on")
-            FxKnob("FDBK", "flanger_feedback", c)
-            FxKnob("DEPTH", "flanger_mod_depth", c)
-            FxKnob("CTR", "flanger_center", c)
+        FxChipRow("STYLE", (0 until count).map { fxFilterStyleName(model, it) }, style, c) {
+            synth.setI("filter_fx_style", it)
         }
-        VitalEffectID.PHASER -> KnobRow {
-            FxKnob("MIX", "phaser_dry_wet", c, autoOn = "phaser_on")
-            FxKnob("FDBK", "phaser_feedback", c)
-            FxKnob("CTR", "phaser_center", c)
-            FxKnob("DEPTH", "phaser_mod_depth", c)
+        if (model == 5) { // Formant: XY + transpose / resonance / spread
+            KnobRow {
+                FxKnob("X", "filter_fx_formant_x", c)
+                FxKnob("Y", "filter_fx_formant_y", c)
+                FxKnob("TRANSPOSE", "filter_fx_formant_transpose", c)
+                FxKnob("RESONANCE", "filter_fx_formant_resonance", c)
+            }
+            KnobRow {
+                FxKnob("SPREAD", "filter_fx_formant_spread", c)
+                FxKnob("DRIVE", "filter_fx_drive", c)
+                FxKnob("KEY TRK", "filter_fx_keytrack", c)
+                FxKnob("MIX", "filter_fx_mix", c)
+            }
+        } else {
+            KnobRow {
+                FxKnob("CUTOFF", "filter_fx_cutoff", c)
+                FxKnob("RESONANCE", "filter_fx_resonance", c)
+                FxKnob("DRIVE", "filter_fx_drive", c)
+                FxKnob("BLEND", "filter_fx_blend", c)
+            }
+            KnobRow {
+                FxKnob("KEY TRK", "filter_fx_keytrack", c)
+                FxKnob("MIX", "filter_fx_mix", c)
+                if (model == 6) FxKnob("OFFSET", "filter_fx_blend_transpose", c) else Spacer(Modifier.width(40.dp))
+                Spacer(Modifier.width(40.dp))
+            }
         }
-        VitalEffectID.REVERB -> KnobRow {
+    }
+}
+
+// ───────────────────────── REVERB (reverb_section.cpp) — HALL / PLATE ─────────────────────────
+
+/**
+ * El motor de Vital tiene un único reverb (FDN). HALL y PLATE son dos voicings de ese mismo reverb: al cambiar
+ * de modo se cargan los parámetros reverb_* de abajo (después se pueden retocar a mano).
+ * PLATE: ataque rápido y difuso, tono brillante, pre-delay corto, sala pequeña (referencia: modo Plate de
+ * ValhallaVintageVerb: PREDELAY 20 ms, DECAY ~1.9 s, HighFreq 6000 Hz, BassFreq 700 Hz, COLOR 1970s/1980s/Now).
+ */
+private fun SynthState.applyReverbColor(color: Int) {
+    val cutoff = when (color) {
+        0 -> fxHzToMidi(10000f) // 1970s: ancho de banda ~10 kHz
+        1 -> fxHzToMidi(12000f) // 1980s
+        else -> 128f            // NOW: sin recorte (máximo de reverb_pre_high_cutoff)
+    }
+    setFx("reverb_pre_high_cutoff", cutoff)
+}
+
+private fun SynthState.applyReverbMode(mode: Int) {
+    if (mode == 1) { // PLATE
+        setFx("reverb_size", 0.30f)
+        setFx("reverb_decay_time", ln(1.87f) / ln(2f)) // 1.87 s
+        setFx("reverb_delay", 0.020f)                  // 20 ms
+        setFx("reverb_pre_low_cutoff", 0f)
+        setFx("reverb_low_shelf_cutoff", fxHzToMidi(700f))
+        setFx("reverb_low_shelf_gain", 0f)
+        setFx("reverb_high_shelf_cutoff", fxHzToMidi(6000f))
+        setFx("reverb_high_shelf_gain", -4f)
+        setFx("reverb_chorus_amount", 0.15f)
+        setFx("reverb_chorus_frequency", -2f)
+        applyReverbColor(i("reverb_color").coerceIn(0, 2))
+    } else { // HALL
+        setFx("reverb_size", 0.70f)
+        setFx("reverb_decay_time", 2f)                 // 4 s
+        setFx("reverb_delay", 0f)
+        setFx("reverb_pre_low_cutoff", 0f)
+        setFx("reverb_pre_high_cutoff", 110f)
+        setFx("reverb_low_shelf_cutoff", 0f)
+        setFx("reverb_low_shelf_gain", 0f)
+        setFx("reverb_high_shelf_cutoff", 90f)
+        setFx("reverb_high_shelf_gain", -1f)
+        setFx("reverb_chorus_amount", 0.2236f)
+        setFx("reverb_chorus_frequency", -2f)
+    }
+}
+
+@Composable
+private fun ReverbControls(c: Color) {
+    val synth = LocalSynth.current
+    val mode = synth.i("reverb_mode").coerceIn(0, 1)
+    val colorIdx = synth.i("reverb_color").coerceIn(0, 2)
+    FxColumn {
+        FxChipRow("MODE", fxReverbModeNames, mode, c) {
+            synth.setUi("reverb_mode", it.toFloat())
+            synth.applyReverbMode(it)
+        }
+        Txt(
+            text = if (mode == 1) "Plate: fast and diffuse attack, bright tone, short pre-delay"
+            else "Hall: large space, slower build-up, longer tail",
+            size = 8f, color = VC.labelText, weight = FontWeight.Normal,
+        )
+        if (mode == 1) {
+            FxChipRow("COLOR", fxReverbColorNames, colorIdx, c) {
+                synth.setUi("reverb_color", it.toFloat())
+                synth.applyReverbColor(it)
+            }
+        }
+        KnobRow {
             FxKnob("MIX", "reverb_dry_wet", c, autoOn = "reverb_on")
+            FxKnob("TIME", "reverb_decay_time", c)
             FxKnob("SIZE", "reverb_size", c)
-            FxKnob("DECAY", "reverb_decay_time", c)
-            FxKnob("CHORUS", "reverb_chorus_amount", c)
+            FxKnob("DELAY", "reverb_delay", c)
+        }
+        KnobRow {
+            FxKnob("PRE LOW CUT", "reverb_pre_low_cutoff", c)
+            FxKnob("PRE HIGH CUT", "reverb_pre_high_cutoff", c)
+            FxKnob("CHORUS AMT", "reverb_chorus_amount", c)
+            FxKnob("CHORUS FRQ", "reverb_chorus_frequency", c)
+        }
+        FxSubHeader("FEEDBACK EQ · LOW", c)
+        Row(horizontalArrangement = Arrangement.spacedBy(16.dp)) {
+            FxKnob("CUTOFF", "reverb_low_shelf_cutoff", c)
+            FxKnob("GAIN", "reverb_low_shelf_gain", c)
+        }
+        FxSubHeader("FEEDBACK EQ · HIGH", c)
+        Row(horizontalArrangement = Arrangement.spacedBy(16.dp)) {
+            FxKnob("CUTOFF", "reverb_high_shelf_cutoff", c)
+            FxKnob("GAIN", "reverb_high_shelf_gain", c)
+        }
+    }
+}
+
+// ───────────────────────── DISTORTION (distortion.h/.cpp + distortion_section.cpp) ─────────────────────────
+
+private const val DIST_MIN_DRIVE = -30f
+private const val DIST_MAX_DRIVE = 30f
+private const val DIST_PERIOD_SCALE = 1f / 88200f
+private const val DIST_MIN_MULT = 32f / 2147483648f // kMinDistortionMult = 32 / INT_MAX
+private const val DIST_DRAW_PERCENT = 0.9f          // DistortionViewer::kDrawPercent
+
+/** Distortion::getDriveValue(type, drive_dB). */
+private fun distDriveValue(type: Int, db: Float): Float {
+    val scale = 1f / (DIST_MAX_DRIVE - DIST_MIN_DRIVE)
+    return when (type) {
+        4 -> { // bitCrushScale
+            val d = max(db - DIST_MIN_DRIVE, 0f) * scale
+            (d * d).coerceIn(DIST_MIN_MULT, 1f)
+        }
+        5 -> { // downSampleScale
+            var d = max(db - DIST_MIN_DRIVE, 0f) * scale
+            d = -d + 1f
+            val inv = 1f / (d * d).coerceIn(DIST_MIN_MULT, 1f)
+            max(inv * 0.99f, 1f) * DIST_PERIOD_SCALE
+        }
+        else -> 2f.pow(db.coerceIn(DIST_MIN_DRIVE, DIST_MAX_DRIVE) / 6.02059991329f) // driveDbScale
+    }
+}
+
+/** futils::tanh (aproximación racional de Vital). */
+private fun distTanh(x: Float): Float {
+    val a = abs(x)
+    val sq = x * x
+    val num = x * (2.45550750702956f + 2.45550750702956f * a + sq * (0.893229853513558f + 0.821226666969744f * a))
+    val den = 2.44506634652299f + (2.44506634652299f + sq) * abs(x + 0.814642734961073f * x * a)
+    return num / den
+}
+
+/** futils::sin1 (fase 0..1). */
+private fun distSin1(phase: Float): Float {
+    val adj = 0.5f - phase
+    val approx = adj * (8f - 16f * abs(adj))
+    return approx * (0.776f + 0.224f * abs(approx))
+}
+
+private fun distMod(v: Float): Float = v - floor(v)
+
+/** Distortion::getDrivenValue(type, value, drive): cada modo exactamente como en distortion.cpp. */
+private fun distDriven(type: Int, value: Float, drive: Float): Float = when (type) {
+    0 -> distTanh(value * drive)                                          // Soft Clip
+    1 -> (value * drive).coerceIn(-1f, 1f)                                // Hard Clip
+    2 -> abs(distMod(value * drive * 0.25f + 0.75f) * -4f + 2f) - 1f      // Linear Fold
+    3 -> distSin1(distMod(value * drive * -0.25f + 0.5f))                 // Sine Fold
+    4 -> floor(value / drive + 0.5f) * drive                              // Bit Crush
+    5 -> {                                                                // Down Sample
+        val d = 1.001f - DIST_PERIOD_SCALE / drive
+        floor(value / d + 0.5f) * d
+    }
+    6 -> { val s = value * drive; s / (abs(s) + 1f) }                     // Tube
+    7 -> {                                                                // Diode 1
+        val s = value * drive
+        val p = max(s, 0f)
+        (p / (p + 1f) + (s - p)).coerceIn(-1f, 1f)
+    }
+    8 -> { val s = value * drive; s / (abs(s) + 1f) }                     // Diode 2
+    9 -> {                                                                // Zero-Square
+        val sgn = if (value > 0f) 1f else if (value < 0f) -1f else 0f
+        (value * 0.5f + sgn * drive * 0.1f).coerceIn(-1f, 1f)
+    }
+    10 -> (value * drive).coerceIn(-0.5f, 1f)                             // Asym
+    11 -> {                                                               // Power
+        val t = (value * drive).coerceIn(-1f, 1f)
+        t * (t * t * -0.5f + 1.5f)
+    }
+    12 -> abs(value * drive).coerceIn(0f, 1f)                             // Rectify
+    else -> value
+}
+
+/**
+ * Respuesta (y de -1 a 1) del filtro de distorsión: puerto exacto de kDigitalFilterResponseVertexShader
+ * con los uniformes de DistortionFilterResponse::loadShader (12 dB, drive = 1, mix = 1).
+ */
+private fun distFilterResponseY(x: Float, midiCutoff: Float, resonanceUi: Float, blendRaw: Float): Float {
+    val cutoff = max(8f + 0.001f, midiCutoff)
+    val r = resonanceUi.coerceIn(0f, 1f)
+    val q = 0.5f + (16f - 0.5f) * (r * r * r)            // DigitalSvf kDefaultMin/MaxResonance
+    val resonance = (1f / q).coerceIn(0f, 2f)
+    val blend = (blendRaw - 1f).coerceIn(-1f, 1f)         // setupFilter: pass_blend - 1
+    val band = sqrt(1f - blend * blend)
+    val low = if (blend < 0f) -blend else 0f
+    val high = if (blend < 0f) 0f else blend
+    val percent = 0.5f * (x + 1f)
+    val note = 8f + percent * (137f - 8f)                 // kMinMidiNote .. kMaxMidiNote
+    val g = 2f.pow(min((note - cutoff) / 12f, 8f))
+    val g2 = g * g
+    val denRe = g2 - 1f
+    val denIm = g * resonance
+    val numRe = -low + high * g2
+    val numIm = band * g
+    val mag = sqrt(numRe * numRe + numIm * numIm) / max(1e-9f, sqrt(denRe * denRe + denIm * denIm))
+    val db = 8.685889638065037f * ln(max(mag, 1e-9f))
+    return 2f * (db + 30f) / 50f - 1f                     // kMinDb = -30, kMaxDb = 20
+}
+
+/** Curva de transferencia en tiempo real. Arrastrar en vertical cambia DRIVE (DistortionViewer::mouseDrag). */
+@Composable
+private fun DistortionTransferGraph(
+    type: Int,
+    driveUi: Float,
+    color: Color,
+    active: Boolean,
+    onDriveUi: (Float) -> Unit,
+) {
+    val latestUi by rememberUpdatedState(driveUi)
+    val latestSet by rememberUpdatedState(onDriveUi)
+    val driveDb = DIST_MIN_DRIVE + driveUi * (DIST_MAX_DRIVE - DIST_MIN_DRIVE)
+    val line = if (active) color else VC.powerOff
+    Canvas(
+        Modifier
+            .fillMaxWidth()
+            .height(104.dp)
+            .clip(RoundedCornerShape(3.dp))
+            .background(VC.bodyHeading)
+            .pointerInput(Unit) {
+                detectDragGestures { change, drag ->
+                    change.consume()
+                    // drive -= delta.y * rango / ancho  (en UI 0..1: -delta.y / ancho)
+                    latestSet((latestUi - drag.y / size.width).coerceIn(0f, 1f))
+                }
+            },
+    ) {
+        val w = size.width
+        val h = size.height
+        val mid = h / 2f
+        val drive = distDriveValue(type, driveDb)
+        val n = 160
+        drawLine(Color.White.copy(alpha = 0.10f), Offset(0f, mid), Offset(w, mid), 1f)
+        drawLine(Color.White.copy(alpha = 0.06f), Offset(w / 2f, 0f), Offset(w / 2f, h), 1f)
+        val path = Path()
+        for (k in 0 until n) {
+            val t = k / (n - 1f)
+            val v = 2f * t - 1f
+            val result = DIST_DRAW_PERCENT * distDriven(type, v, drive)
+            val px = t * w
+            val py = (1f - result) * mid
+            drawLine(line.copy(alpha = 0.18f), Offset(px, mid), Offset(px, py), w / n + 1f) // relleno al centro
+            if (k == 0) path.moveTo(px, py) else path.lineTo(px, py)
+        }
+        drawPath(path, line, style = Stroke(width = 2.5f))
+    }
+}
+
+@Composable
+private fun DistortionFilterGraph(cutoffUi: Float, resonanceUi: Float, blendUi: Float, color: Color, active: Boolean) {
+    val line = if (active) color else VC.powerOff
+    val midi = FX_SPECS.getValue("distortion_filter_cutoff").let { it.lo + cutoffUi * (it.hi - it.lo) }
+    val blend = FX_SPECS.getValue("distortion_filter_blend").let { it.lo + blendUi * (it.hi - it.lo) }
+    Canvas(
+        Modifier
+            .fillMaxWidth()
+            .height(72.dp)
+            .clip(RoundedCornerShape(3.dp))
+            .background(VC.bodyHeading),
+    ) {
+        val w = size.width
+        val h = size.height
+        val n = 160
+        val path = Path()
+        for (k in 0 until n) {
+            val t = k / (n - 1f)
+            val y = distFilterResponseY(2f * t - 1f, midi, resonanceUi, blend).coerceIn(-1.2f, 1.2f)
+            val px = t * w
+            val py = (1f - y) * h / 2f
+            drawLine(line.copy(alpha = 0.18f), Offset(px, h), Offset(px, py), w / n + 1f) // relleno desde abajo
+            if (k == 0) path.moveTo(px, py) else path.lineTo(px, py)
+        }
+        drawPath(path, line, style = Stroke(width = 2.5f))
+    }
+}
+
+@Composable
+private fun DistortionControls(fx: VitalEffectID) {
+    val synth = LocalSynth.current
+    val c = fx.color
+    val on = synth.fxEnabled(fx)
+    val type = synth.i("distortion_type").coerceIn(0, fxDistortionTypeNames.lastIndex)
+    val order = synth.i("distortion_filter_order").coerceIn(0, 2)
+    val driveSpec = FX_SPECS.getValue("distortion_drive")
+    val driveUi = synth.f("distortion_drive", driveSpec.def)
+    val cutUi = synth.f("distortion_filter_cutoff", FX_SPECS.getValue("distortion_filter_cutoff").def)
+    val resUi = synth.f("distortion_filter_resonance", FX_SPECS.getValue("distortion_filter_resonance").def)
+    val blendUi = synth.f("distortion_filter_blend", FX_SPECS.getValue("distortion_filter_blend").def)
+
+    FxColumn {
+        FxChipRow("TYPE", fxDistortionTypeNames, type, c) { synth.setI("distortion_type", it) }
+        DistortionTransferGraph(type, driveUi, c, on) { ui ->
+            synth.setF("distortion_drive", ui, driveSpec.lo + ui * (driveSpec.hi - driveSpec.lo))
+        }
+        KnobRow {
+            FxKnob("DRIVE", "distortion_drive", c)
+            FxKnob("MIX", "distortion_mix", c, autoOn = "distortion_on")
+        }
+        FxChipRow("FILTER", fxDistortionFilterOrderNames, order, c) { synth.setI("distortion_filter_order", it) }
+        DistortionFilterGraph(cutUi, resUi, blendUi, c, on && order != 0)
+        Row(Modifier.alpha(if (order == 0) 0.55f else 1f).fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween) {
+            FxKnob("CUTOFF", "distortion_filter_cutoff", c)
+            FxKnob("RESONANCE", "distortion_filter_resonance", c)
+            FxKnob("BLEND", "distortion_filter_blend", c)
         }
     }
 }
@@ -661,7 +1306,7 @@ private fun FxKnobs(fx: VitalEffectID) {
 
 /** Perilla por banda: valor RAW del motor (umbral dB, ratio, ganancia dB) mapeado a 0..1. */
 @Composable
-private fun CompKnob(label: String, key: String, lo: Float, hi: Float, color: Color) {
+private fun CompKnob(label: String, key: String, lo: Float, hi: Float, color: Color, units: String = "") {
     val synth = LocalSynth.current
     val raw = synth.f(key, COMP_DEFAULTS[key] ?: lo)
     VitalKnob(
@@ -670,6 +1315,8 @@ private fun CompKnob(label: String, key: String, lo: Float, hi: Float, color: Co
         onValueChange = { v -> synth.setF(key, lo + v.coerceIn(0f, 1f) * (hi - lo)) },
         size = 32.dp,
         color = color,
+        valueText = fxFormat(raw, units),
+        showsValue = true,
     )
 }
 
@@ -692,14 +1339,14 @@ private fun CompressorBandColumn(band: String, title: String, color: Color, modi
             contentAlignment = Alignment.Center,
         ) { Txt(title, size = 9f, color = VC.bodyText, letterSpacing = 1f) }
         Row(horizontalArrangement = Arrangement.spacedBy(4.dp)) {
-            CompKnob("UP TH", "compressor_${band}_upper_threshold", -80f, 0f, color)
+            CompKnob("UP TH", "compressor_${band}_upper_threshold", -80f, 0f, color, " dB")
             CompKnob("UP RT", "compressor_${band}_upper_ratio", 0f, 1f, color)
         }
         Row(horizontalArrangement = Arrangement.spacedBy(4.dp)) {
-            CompKnob("LO TH", "compressor_${band}_lower_threshold", -80f, 0f, color)
+            CompKnob("LO TH", "compressor_${band}_lower_threshold", -80f, 0f, color, " dB")
             CompKnob("LO RT", "compressor_${band}_lower_ratio", -1f, 1f, color)
         }
-        CompKnob("GAIN", "compressor_${band}_gain", -30f, 30f, color)
+        CompKnob("GAIN", "compressor_${band}_gain", -30f, 30f, color, " dB")
     }
 }
 
@@ -711,7 +1358,11 @@ private fun CompressorControls(fx: VitalEffectID) {
 
     Column(Modifier.fillMaxWidth(), verticalArrangement = Arrangement.spacedBy(12.dp)) {
         // Modo: Multiband / Low / High / Single
-        Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(3.dp)) {
+        Row(
+            Modifier.horizontalScroll(rememberScrollState()),
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.spacedBy(3.dp),
+        ) {
             Txt("MODE", size = 8f, color = VC.labelText, modifier = Modifier.padding(end = 4.dp))
             fxCompressorModeNames.forEachIndexed { idx, name ->
                 Chip(name, selected = bands == idx, selectedBg = c, size = 9f, padH = 8.dp, padV = 6.dp) {
@@ -722,8 +1373,8 @@ private fun CompressorControls(fx: VitalEffectID) {
 
         KnobRow {
             FxKnob("MIX", "compressor_mix", c)
-            FxKnob("ATK", "compressor_attack", c)
-            FxKnob("REL", "compressor_release", c)
+            FxKnob("ATTACK", "compressor_attack", c)
+            FxKnob("RELEASE", "compressor_release", c)
             Spacer(Modifier.width(40.dp))
         }
 
@@ -958,7 +1609,7 @@ private fun FxExtraPanel() {
                         fxDistortionFilterOrderNames.forEachIndexed { idx, name ->
                             Chip(
                                 name, selected = filterOrder == idx, selectedBg = distColor,
-                                modifier = Modifier.width(38.dp), padH = 0.dp, padV = 3.dp,
+                                modifier = Modifier.width(44.dp), padH = 0.dp, padV = 3.dp,
                             ) { synth.setI("distortion_filter_order", idx) }
                         }
                     }
