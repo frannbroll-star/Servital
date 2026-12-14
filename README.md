@@ -1,18 +1,19 @@
-# Vital Synth (iOS)
+# Servital (Android)
 
-iOS port of [Vital](https://github.com/mtytel/vital) — standalone app + AUv3 plugin.
+A free, open-source Android synthesizer inspired by the Serum workflow, built on top of the open-source [Vital](https://github.com/mtytel/vital) / [Vial](https://github.com) C++ audio engine by **Matt Tytel**.
 
-## Targets
+> **Disclaimer:** Independent community project licensed under GPLv3. Not affiliated with, endorsed by, or associated with Vital Audio or Xfer Records.
 
-- **Vital Synth** — standalone iOS synth
-- **VitalAU** — AUv3 instrument
+## Features
+- C++ Vital / Vial audio engine compiled via JNI and [Oboe](https://github.com).
+- Touch UI built with Kotlin and Jetpack Compose featuring calibrated envelopes, LFOs, and a full modulation matrix.
+- Software Arpeggiator (`ARP`) with pattern banks and a procedural Noise Oscillator.
 
-## Build
+## Build (Android)
+1. Open the project in **Android Studio** (with NDK and CMake installed) or run the **GitHub Actions** workflow.
+2. Build the `debug` or `release` variant (`./gradlew assembleDebug`) to generate the `.apk`.
 
-Open `Vital Synth.xcodeproj` in Xcode and build the **Vital Synth** scheme for a device or simulator.
-
-The C++ engine is linked via `lib/libVitalEngine.a` (built from `cpp/` + the `vial/` Vital sources).
-
-## License
-
-Vital’s engine is licensed under the **GNU GPL v3** — see [LICENSE](LICENSE).
+## Credits & License
+- **Original Engine:** Copyright © 2013–2019 **Matt Tytel** ([Vital](https://github.com/mtytel/vital)) and [Vial](https://github.com) contributors.
+- **Android Audio & UI:** Google Oboe & Jetpack Compose (Apache-2.0).
+- **License:** This project is licensed under the **GNU General Public License v3.0 (GPLv3)** — see [LICENSE](LICENSE).
