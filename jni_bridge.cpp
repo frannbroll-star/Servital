@@ -1,6 +1,23 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+//
+// Copyright 2013-2019 Matt Tytel — autor original de Vital (https://github.com/mtytel/vital).
+// Copyright (C) Los autores de Vital / Vial (fork no oficial de mtytel/vital), licenciados bajo GPLv3.
+//
+// Este programa es software libre: puede redistribuirlo y/o modificarlo bajo los términos de la
+// Licencia Pública General de GNU publicada por la Free Software Foundation, ya sea la versión 3
+// de la Licencia o (a su elección) cualquier versión posterior.
+//
+// Este programa se distribuye con la esperanza de que sea útil, pero SIN NINGUNA GARANTÍA; ni
+// siquiera la garantía implícita de COMERCIABILIDAD o IDONEIDAD PARA UN PROPÓSITO PARTICULAR.
+// Consulte la Licencia Pública General de GNU para más detalles.
+//
+// Debería haber recibido una copia de la Licencia Pública General de GNU junto con este programa
+// (archivo LICENSE). Si no, consulte <https://www.gnu.org/licenses/>.
+//
+// Servital no está afiliado ni respaldado por Vital Audio ni por Matt Tytel.
 //
 //  jni_bridge.cpp
-//  Vital Synth (Android)
+//  Servital (Android) — basado en Vital / Vial
 //
 //  Port 1:1 de Engine/VitalEngineWrapper.mm (ObjC++) a C++/JNI + Oboe.
 //  Kotlin: package com.vitalsynth, object/class VitalEngineWrapper (métodos `external`).
