@@ -3578,7 +3578,7 @@ private fun SerumLfoNodeEditor(lfo: Int, version: Int, color: Color, modifier: M
     }
 }
 
-/** Formas oficiales de Serum 2 (BASIC / SIDECHAIN / RHYTHMIC / AUDIOTENT) → se cargan en el LFO como nodos editables. */
+/** Formas oficiales de Serum 2 (BASIC / SIDECHAIN / RHYTHMIC / AT) → se cargan en el LFO como nodos editables. */
 @Composable
 private fun SerumLfoShapeBrowser(lfo: Int, smooth: Boolean, onApplied: () -> Unit) {
     var open by remember { mutableStateOf(false) }

@@ -658,13 +658,14 @@ class MainActivity : ComponentActivity() {
 
     override fun onPause() {
         if (::synth.isInitialized) {
-            synth.engine.allNotesOff()
+            ArpHost.allNotesOff()
             if (synth.recording) synth.toggleRecording()
         }
         super.onPause()
     }
 
     override fun onDestroy() {
+        ArpHost.stop()
         wrapper.stop()
         super.onDestroy()
     }
@@ -758,7 +759,7 @@ class MainActivity : ComponentActivity() {
 
 // ───────────────────────── Pantalla principal (VitalAUView) ─────────────────────────
 
-private val tabTitles = listOf("VOICE", "EFFECTS", "MATRIX", "ADVANCED", "WARP / NOISE")
+private val tabTitles = listOf("VOICE", "EFFECTS", "MATRIX", "ADVANCED", "WARP / NOISE", "ARP")
 
 @Composable
 fun VitalApp(synth: SynthState, wrapper: VitalEngineWrapper) {
@@ -770,7 +771,7 @@ fun VitalApp(synth: SynthState, wrapper: VitalEngineWrapper) {
         val kbH = kbHeight.coerceIn(40f, 110f)
 
         LaunchedEffect(synth.keysOn) {
-            if (!synth.keysOn) synth.engine.allNotesOff()
+            if (!synth.keysOn) ArpHost.allNotesOff()
         }
 
         Box(
@@ -793,9 +794,9 @@ fun VitalApp(synth: SynthState, wrapper: VitalEngineWrapper) {
                     KeyboardHandle { dy -> kbHeight = (kbHeight - dy).coerceIn(40f, 110f) }
                     VitalKeyboard(
                         Modifier.fillMaxWidth().height(kbH.dp),
-                        onNoteOn = { n, v -> synth.engine.noteOn(n, v) },
-                        onNoteOff = { n -> synth.engine.noteOff(n) },
-                        onAllNotesOff = { synth.engine.allNotesOff() },
+                        onNoteOn = { n, v -> ArpHost.noteOn(n, v) },
+                        onNoteOff = { n -> ArpHost.noteOff(n) },
+                        onAllNotesOff = { ArpHost.allNotesOff() },
                     )
                 }
             }
@@ -868,7 +869,7 @@ private fun HeaderBar(
             Row(Modifier.padding(start = 10.dp), verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(6.dp)) {
                 Box(Modifier.size(3.dp, 18.dp).background(VC.accent))
                 Column {
-                    Txt("VITAL", 16f, Color.White, FontWeight.Black)
+                    Txt("SERVITAL", 16f, Color.White, FontWeight.Black)
                     Txt("Android · Derbin Hamler", 7f, VC.labelText, FontWeight.Medium)
                 }
             }
@@ -942,6 +943,11 @@ private fun HeaderBar(
                 )
             }
         }
+        // Créditos
+        Txt(
+            "Matt Tytel · Vital / Vial (GPL-3.0) · Oboe & Jetpack Compose", 7f, VC.labelText, FontWeight.Medium,
+            modifier = Modifier.fillMaxWidth().background(VC.headerBg).padding(horizontal = 10.dp, vertical = 2.dp),
+        )
         Box(Modifier.fillMaxWidth().height(1.dp).background(VC.panelEdge))
     }
 }
@@ -967,6 +973,7 @@ private fun MainBody(tab: Int, maxWidth: Dp, wrapper: VitalEngineWrapper) {
                 2 -> MatrixTabFull()
                 3 -> AdvancedTabFull()
                 4 -> HyperpopNoiseTab()
+                5 -> ArpTab()
                 else -> VoiceTab()
             }
         }
