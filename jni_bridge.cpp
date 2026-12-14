@@ -265,6 +265,12 @@ public:
     std::map<std::pair<std::string, std::string>, vital::ModulationConnection *> _modConnections;
     // Conexiones cuya potencia fijó el usuario/preset de forma explícita: no se tocan con la curva automática env -> FM.
     std::set<std::pair<std::string, std::string>> _powerExplicit;
+    // Conexiones de la MATRIX con INVERT activo (SerumBridge.matrixSetInvert): el motor recibe el monto con el signo cambiado.
+    std::set<std::pair<std::string, std::string>> _invertConns;
+    // Calibración del editor de LFO (SerumBridge.lfoCalibration): se mide una sola vez contra el motor.
+    std::mutex          _lfoCalibLock;
+    bool                _lfoCalibDone = false;
+    float               _lfoCalib[2] = { 1.0f, 1.0f };
     // modulation_N_power (rango Vital ±10) que Serum aplica a env -> FM.
     static constexpr float kFmEnvPower = -2.0f;
     // Cached display frames (256 float32 samples per frame) per oscillator
@@ -967,6 +973,7 @@ public:
         connection->destination_name.clear();
         _modConnections.erase(key);
         _powerExplicit.erase(key);
+        _invertConns.erase(key);
 
         // Las rutas aux que apuntaban a este slot (modulation_N_*) quedarían
         // gobernando a la próxima conexión que lo reutilice.
@@ -1024,6 +1031,150 @@ public:
             arr.push_back(o);
         }
         return arr.dump();
+    }
+
+    // ─── SerumBridge · MATRIX ────────────────────────────────────────────────
+    // Una fila de la matriz = una conexión (source -> destination). El "aux" de Serum se resuelve como en Vital:
+    // otra conexión (auxSource -> modulation_{slot+1}_amount) que modula el monto de la fila principal.
+    // Esas conexiones aux NO se listan como filas: van plegadas en aux_source / aux_power de su fila.
+    // Potencias en ±1 (modulation_N_power de Vital / 10), igual que setModulationPower.
+
+    static bool _isModSlotDest(const std::string &dst) {
+        return dst.compare(0, 11, "modulation_") == 0;
+    }
+
+    /// Requiere _lock. modulation_{slot+1}_power normalizado a ±1.
+    float _modPowerNormLocked(int slot) {
+        auto it = _controls.find("modulation_" + std::to_string(slot + 1) + "_power");
+        return it == _controls.end() ? 0.0f : ((float)it->second->value()) / 10.0f;
+    }
+
+    /// Requiere _lock. Fuente de la conexión aux de la fila cuyo slot es `slot` ("" si no tiene) y su slot.
+    std::string _auxOfSlotLocked(int slot, int *auxSlot) {
+        const std::string auxDest = "modulation_" + std::to_string(slot + 1) + "_amount";
+        for (const auto &entry : _modConnections) {
+            if (entry.first.second != auxDest) continue;
+            if (auxSlot) *auxSlot = entry.second->modulation_processor->index();
+            return entry.first.first;
+        }
+        return std::string();
+    }
+
+    /// [{source, destination, amount (lógico), power, bipolar, stereo, bypass, index, invert, aux_source, aux_power}, …]
+    /// amount = monto del motor con el signo de INVERT deshecho (lo que el usuario fijó); ordenado por slot.
+    std::string matrixRowsJSON() {
+        struct Row {
+            std::string source, destination, auxSource;
+            float amount, power, auxPower;
+            bool bipolar, stereo, bypass, invert;
+            int index;
+        };
+        std::vector<Row> rows;
+        {
+            std::lock_guard<std::mutex> lock(_lock);
+            for (const auto &entry : _modConnections) {
+                if (_isModSlotDest(entry.first.second)) continue;   // conexión aux: va dentro de su fila
+                auto *proc = entry.second->modulation_processor.get();
+                const int idx = proc->index();
+                const bool inv = _invertConns.count(entry.first) != 0;
+                float power = _modPowerNormLocked(idx);
+                if (_isEnvToDistortion(entry.first.first, entry.first.second) &&
+                    !_powerExplicit.count(entry.first))
+                    power = 0.0f;                                    // curva automática env -> FM: interna
+                int auxSlot = -1;
+                const std::string aux = _auxOfSlotLocked(idx, &auxSlot);
+                const float engineAmount = (float)proc->currentBaseValue();
+                rows.push_back({ entry.first.first, entry.first.second, aux,
+                                 inv ? -engineAmount : engineAmount, power,
+                                 auxSlot >= 0 ? _modPowerNormLocked(auxSlot) : 0.0f,
+                                 proc->isBipolar() ? true : false,
+                                 proc->isStereo() ? true : false,
+                                 proc->isBypassed() ? true : false,
+                                 inv, idx });
+            }
+        }
+        std::sort(rows.begin(), rows.end(), [](const Row &a, const Row &b) { return a.index < b.index; });
+        json arr = json::array();
+        for (const Row &row : rows) {
+            json o;
+            o["source"]      = row.source;
+            o["destination"] = row.destination;
+            o["amount"]      = row.amount;
+            o["power"]       = row.power;
+            o["bipolar"]     = row.bipolar;
+            o["stereo"]      = row.stereo;
+            o["bypass"]      = row.bypass;
+            o["index"]       = row.index;
+            o["invert"]      = row.invert;
+            o["aux_source"]  = row.auxSource;
+            o["aux_power"]   = row.auxPower;
+            arr.push_back(o);
+        }
+        return arr.dump();
+    }
+
+    /// Monto lógico (±1, ya en escala del motor) -> motor, aplicando INVERT si está activo.
+    void matrixSetAmount(const std::string &source, const std::string &destination, float amount) {
+        if (!std::isfinite(amount)) return;
+        const float logical = std::max(-1.0f, std::min(1.0f, amount));
+        bool inv;
+        {
+            std::lock_guard<std::mutex> lock(_lock);
+            inv = _invertConns.count(std::make_pair(source, destination)) != 0;
+        }
+        setModulationAmount(inv ? -logical : logical, source, destination);
+    }
+
+    /// INVERT = cambiar el signo del monto que recibe el motor. El monto lógico (matrixRowsJSON.amount) no cambia.
+    void matrixSetInvert(const std::string &source, const std::string &destination, bool invert) {
+        std::lock_guard<std::mutex> lock(_lock);
+        auto *c = _modConnectionLocked(source, destination);
+        if (!c) return;
+        const auto key = std::make_pair(source, destination);
+        const bool was = _invertConns.count(key) != 0;
+        if (was == invert) return;
+        if (invert) _invertConns.insert(key); else _invertConns.erase(key);
+        auto *proc = c->modulation_processor.get();
+        proc->setBaseValue(-(float)proc->currentBaseValue());
+    }
+
+    /// auxSource vacío = quitar el aux. Conserva la curva del aux al cambiar de fuente. false si la fila no existe,
+    /// si la fuente no es válida o si el banco de modulaciones está lleno.
+    bool matrixSetAux(const std::string &source, const std::string &destination, const std::string &auxSource) {
+        if (_isModSlotDest(destination)) return false;               // no hay aux de un aux
+        std::string oldAux, auxDest;
+        float keepPower = 0.0f;
+        {
+            std::lock_guard<std::mutex> lock(_lock);
+            auto *c = _modConnectionLocked(source, destination);
+            if (!c) return false;
+            const int slot = c->modulation_processor->index();
+            auxDest = "modulation_" + std::to_string(slot + 1) + "_amount";
+            int auxSlot = -1;
+            oldAux = _auxOfSlotLocked(slot, &auxSlot);
+            if (oldAux == auxSource) return true;
+            if (auxSlot >= 0) keepPower = _modPowerNormLocked(auxSlot);
+        }
+        if (!oldAux.empty()) disconnectModulation(oldAux, auxDest);
+        if (auxSource.empty()) return true;
+        if (!connectModulation(auxSource, auxDest, 1.0f)) return false;
+        if (std::fabs(keepPower) > 1e-6f) setModulationPower(keepPower, auxSource, auxDest);
+        return true;
+    }
+
+    void matrixSetAuxPower(const std::string &source, const std::string &destination, float power) {
+        if (!std::isfinite(power)) return;
+        std::string auxSource, auxDest;
+        {
+            std::lock_guard<std::mutex> lock(_lock);
+            auto *c = _modConnectionLocked(source, destination);
+            if (!c) return;
+            const int slot = c->modulation_processor->index();
+            auxDest = "modulation_" + std::to_string(slot + 1) + "_amount";
+            auxSource = _auxOfSlotLocked(slot, nullptr);
+        }
+        if (auxSource.empty()) return;
+        setModulationPower(power, auxSource, auxDest);
     }
 
     std::vector<float> getSampleDisplayBuffer() {
@@ -1469,6 +1620,87 @@ public:
         LineGenerator *src = _lfoSource(lfoIndex);
         if (!src) return false;
         src->setSmooth(enabled);
+        src->render();
+        return true;
+    }
+
+    // ─── SerumBridge · LFO ───────────────────────────────────────────────────
+
+    /// {valor = 1 − y ? 1 : 0, signo de potencia}. Se mide una vez contra el LineGenerator real (LFO 1, con su estado
+    /// guardado y restaurado): rampa (0,0)->(1,1) para la orientación de Y y potencia +4 para el signo.
+    /// "signo" es el factor que lleva la potencia de Serum (espacio de y guardada, serumPowerScale) a la del motor.
+    std::vector<float> lfoCalibration() {
+        std::lock_guard<std::mutex> guard(_lfoCalibLock);
+        if (_lfoCalibDone) return { _lfoCalib[0], _lfoCalib[1] };
+        float oneMinusY = 1.0f, sign = 1.0f;                         // valores de Vital si la medición no se puede hacer
+        LineGenerator *src = _lfoSource(0);
+        if (src) {
+            std::string backup;
+            bool saved = false;
+            try { backup = src->stateToJson().dump(); saved = !backup.empty(); } catch (...) { saved = false; }
+            if (saved) {
+                try {
+                    src->setSmooth(false);
+                    src->setNumPoints(2);
+                    src->setPoint(0, { 0.0f, 0.0f });
+                    src->setPoint(1, { 1.0f, 1.0f });
+                    src->setPower(0, 0.0f);
+                    src->setPower(1, 0.0f);
+                    src->render();
+                    const vital::mono_float *buf = src->getBuffer();
+                    const int res = src->resolution();
+                    if (buf && res >= 8) {
+                        oneMinusY = (buf[0] > 0.5f) ? 1.0f : 0.0f;
+                        src->setPower(0, 4.0f);
+                        src->render();
+                        const float vm = buf[res / 2];
+                        const float yMid = (oneMinusY > 0.5f) ? 1.0f - vm : vm;
+                        sign = (yMid < 0.5f) ? 1.0f : -1.0f;         // serumPowerScale(0.5, +4) = 0.119 < 0.5
+                    }
+                } catch (...) {}
+                try {
+                    src->jsonToState(json::parse(backup));
+                    src->render();
+                } catch (...) {}
+            }
+        }
+        _lfoCalib[0] = oneMinusY;
+        _lfoCalib[1] = sign;
+        _lfoCalibDone = true;
+        return { oneMinusY, sign };
+    }
+
+    /// xyc = (x, y, curva) por punto, formato Serum (y 1 = abajo, curva 0.5 = recta; potencia = 8 × (curva − 0.5)).
+    /// Convierte con lfoCalibration y reemplaza la forma entera del LFO.
+    bool applyLfoShape(int lfoIndex, const std::vector<float> &xyc, bool smooth) {
+        LineGenerator *src = _lfoSource(lfoIndex);
+        if (!src) return false;
+        const int n = (int)(xyc.size() / 3);
+        if (n < 2 || n > LineGenerator::kMaxPoints) return false;
+        const std::vector<float> calib = lfoCalibration();
+        const bool oneMinusY = calib[0] > 0.5f;
+        const float sign = calib[1] < 0.0f ? -1.0f : 1.0f;
+
+        src->setNumPoints(n);
+        float prevX = 0.0f;
+        for (int i = 0; i < n; ++i) {
+            float x = xyc[(size_t)i * 3];
+            float y = xyc[(size_t)i * 3 + 1];
+            float cv = xyc[(size_t)i * 3 + 2];
+            if (!std::isfinite(x)) x = 0.0f;
+            if (!std::isfinite(y)) y = 0.0f;
+            if (!std::isfinite(cv)) cv = 0.5f;
+            x = std::max(0.0f, std::min(1.0f, x));
+            y = std::max(0.0f, std::min(1.0f, y));
+            cv = std::max(0.0f, std::min(1.0f, cv));
+            if (i == 0) x = 0.0f;
+            if (i == n - 1) x = 1.0f;
+            x = std::max(x, prevX);
+            prevX = x;
+            src->setPoint(i, { x, oneMinusY ? y : 1.0f - y });
+            src->setPower(i, (i == n - 1) ? 0.0f : sign * 8.0f * (cv - 0.5f));
+        }
+        src->setSmooth(smooth);
         src->render();
         return true;
     }
@@ -2554,4 +2786,35 @@ Java_com_vitalsynth_NoiseSamplerBridge_loadSamples(
         return JNI_FALSE;
 
     return JNI_TRUE;
+}
+
+
+// ── SerumBridge (ENV / LFO / MATRIX de Serum; declaraciones en SerumLfoLibrary.kt) ────────────────────────────────
+#define JFN_SB(ret, name) extern "C" JNIEXPORT ret JNICALL Java_com_vitalsynth_SerumBridge_##name
+
+JFN_SB(jboolean, applyLfoShape)(JNIEnv *env, jobject, jint lfo, jfloatArray xyc, jboolean smooth) {
+    CORE_OR(JNI_FALSE);
+    if (!xyc) return JNI_FALSE;
+    return c->applyLfoShape(lfo, jToFloats(env, xyc), smooth == JNI_TRUE) ? JNI_TRUE : JNI_FALSE;
+}
+JFN_SB(jfloatArray, lfoCalibration)(JNIEnv *env, jobject) {
+    CORE_OR(nullptr);
+    return jFloatArrayOrNull(env, c->lfoCalibration());
+}
+JFN_SB(jstring, matrixRowsJSON)(JNIEnv *env, jobject) {
+    CORE_OR(env->NewStringUTF("[]"));
+    return env->NewStringUTF(c->matrixRowsJSON().c_str());
+}
+JFN_SB(void, matrixSetAmount)(JNIEnv *env, jobject, jstring source, jstring destination, jfloat amount) {
+    CORE_VOID; c->matrixSetAmount(jToStr(env, source), jToStr(env, destination), amount);
+}
+JFN_SB(jboolean, matrixSetAux)(JNIEnv *env, jobject, jstring source, jstring destination, jstring auxSource) {
+    CORE_OR(JNI_FALSE);
+    return c->matrixSetAux(jToStr(env, source), jToStr(env, destination), jToStr(env, auxSource)) ? JNI_TRUE : JNI_FALSE;
+}
+JFN_SB(void, matrixSetAuxPower)(JNIEnv *env, jobject, jstring source, jstring destination, jfloat power) {
+    CORE_VOID; c->matrixSetAuxPower(jToStr(env, source), jToStr(env, destination), power);
+}
+JFN_SB(void, matrixSetInvert)(JNIEnv *env, jobject, jstring source, jstring destination, jboolean invert) {
+    CORE_VOID; c->matrixSetInvert(jToStr(env, source), jToStr(env, destination), invert == JNI_TRUE);
 }
