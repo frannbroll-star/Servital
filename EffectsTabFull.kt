@@ -49,6 +49,7 @@ import kotlin.math.ln
 import kotlin.math.max
 import kotlin.math.min
 import kotlin.math.pow
+import kotlin.math.roundToInt
 import kotlin.math.sqrt
 
 /* ═════════════════════════════════════════════════════════════════════
@@ -157,12 +158,12 @@ private val FX_SPECS: Map<String, FxSpec> = listOf(
     FxSpec("chorus_feedback", -0.95f, 0.95f, 0.5f, units = "%", mult = 100f),
     FxSpec("chorus_mod_depth", 0f, 1f, 0.5f, units = "%", mult = 100f),
     FxSpec("chorus_frequency", -6f, 3f, 0.333f, FxScale.EXP, " secs", invert = true),
-    FxSpec("chorus_cutoff", 8f, 136f, 0.40625f),
-    FxSpec("chorus_spread", 0f, 1f, 1f),
+    FxSpec("chorus_cutoff", 8f, 136f, 0.40625f, hz = true),
+    FxSpec("chorus_spread", 0f, 1f, 1f, units = "%", mult = 100f),
     FxSpec("chorus_delay_1", -10f, -5.64386f, 0.229556f, FxScale.EXP, "ms", 1000f),
     FxSpec("chorus_delay_2", -10f, -5.64386f, 0.688667f, FxScale.EXP, " ms", 1000f),
     // COMPRESSOR
-    FxSpec("compressor_mix", 0f, 1f, 1f),
+    FxSpec("compressor_mix", 0f, 1f, 1f, units = "%", mult = 100f),
     FxSpec("compressor_attack", 0f, 1f, 0.5f, units = "%", mult = 100f),
     FxSpec("compressor_release", 0f, 1f, 0.5f, units = "%", mult = 100f),
     // DELAY
@@ -170,35 +171,35 @@ private val FX_SPECS: Map<String, FxSpec> = listOf(
     FxSpec("delay_feedback", -1f, 1f, 0.5f, units = "%", mult = 100f),
     FxSpec("delay_frequency", -2f, 9f, 0.3636f, FxScale.EXP, " secs", invert = true),
     FxSpec("delay_aux_frequency", -2f, 9f, 0.3636f, FxScale.EXP, " secs", invert = true),
-    FxSpec("delay_filter_cutoff", 8f, 136f, 0.40625f),
-    FxSpec("delay_filter_spread", 0f, 1f, 1f),
+    FxSpec("delay_filter_cutoff", 8f, 136f, 0.40625f, hz = true),
+    FxSpec("delay_filter_spread", 0f, 1f, 1f, units = "%", mult = 100f),
     // DISTORTION
-    FxSpec("distortion_mix", 0f, 1f, 0f),
+    FxSpec("distortion_mix", 0f, 1f, 0f, units = "%", mult = 100f),
     FxSpec("distortion_drive", -30f, 30f, 0.5f, units = " dB"),
     FxSpec("distortion_filter_cutoff", 8f, 136f, 0.5625f, hz = true),
     FxSpec("distortion_filter_resonance", 0f, 1f, 0.5f, units = "%", mult = 100f),
-    FxSpec("distortion_filter_blend", 0f, 2f, 0f),
+    FxSpec("distortion_filter_blend", 0f, 2f, 0f, units = "%", mult = 50f),   // 0..2 (LP→BP→HP) = 0..100 %
     // EQ
     FxSpec("eq_low_cutoff", 8f, 136f, 0.25f, hz = true),
     FxSpec("eq_low_gain", -15f, 15f, 0.5f, units = " dB"),
     FxSpec("eq_low_resonance", 0f, 1f, 0.3163f, FxScale.QUAD, "%", 100f),
     FxSpec("eq_band_cutoff", 8f, 136f, 0.5625f, hz = true),
     FxSpec("eq_band_gain", -15f, 15f, 0.5f, units = " dB"),
-    FxSpec("eq_band_resonance", 0f, 1f, 0.4473f, FxScale.QUAD, "", 100f),
+    FxSpec("eq_band_resonance", 0f, 1f, 0.4473f, FxScale.QUAD, "%", 100f),
     FxSpec("eq_high_cutoff", 8f, 136f, 0.71875f, hz = true),
     FxSpec("eq_high_gain", -15f, 15f, 0.5f, units = " dB"),
-    FxSpec("eq_high_resonance", 0f, 1f, 0.3163f, FxScale.QUAD, "", 100f),
+    FxSpec("eq_high_resonance", 0f, 1f, 0.3163f, FxScale.QUAD, "%", 100f),
     // FILTER FX (filter_fx_* = grupo "fx" de filter_parameter_list)
     FxSpec("filter_fx_mix", 0f, 1f, 1f, units = "%", mult = 100f),
     FxSpec("filter_fx_cutoff", 8f, 136f, 0.40625f, hz = true),
     FxSpec("filter_fx_resonance", 0f, 1f, 0.5f, units = "%", mult = 100f),
     FxSpec("filter_fx_drive", 0f, 20f, 0f, units = "dB"),
-    FxSpec("filter_fx_blend", 0f, 2f, 0f),
+    FxSpec("filter_fx_blend", 0f, 2f, 0f, units = "%", mult = 50f),
     FxSpec("filter_fx_blend_transpose", 0f, 84f, 0.5f, units = " semitones"),
     FxSpec("filter_fx_keytrack", -1f, 1f, 0.5f, units = "%", mult = 100f),
-    FxSpec("filter_fx_formant_x", 0f, 1f, 0.5f),
-    FxSpec("filter_fx_formant_y", 0f, 1f, 0.5f),
-    FxSpec("filter_fx_formant_transpose", -12f, 12f, 0.5f),
+    FxSpec("filter_fx_formant_x", 0f, 1f, 0.5f, units = "%", mult = 100f),
+    FxSpec("filter_fx_formant_y", 0f, 1f, 0.5f, units = "%", mult = 100f),
+    FxSpec("filter_fx_formant_transpose", -12f, 12f, 0.5f, units = " st"),
     FxSpec("filter_fx_formant_resonance", 0.3f, 1f, 0.785714f, units = "%", mult = 100f),
     FxSpec("filter_fx_formant_spread", -1f, 1f, 0.5f, units = "%", mult = 100f),
     // FLANGER  (flanger_dry_wet: rango real de Vital 0..0.5, se muestra x200 = 0..100 %)
@@ -207,22 +208,22 @@ private val FX_SPECS: Map<String, FxSpec> = listOf(
     FxSpec("flanger_mod_depth", 0f, 1f, 0.5f, units = "%", mult = 100f),
     FxSpec("flanger_center", 8f, 136f, 0.4375f, hz = true),
     FxSpec("flanger_frequency", -5f, 2f, 1f, FxScale.EXP, " secs", invert = true),
-    FxSpec("flanger_phase_offset", 0f, 1f, 1f / 3f, mult = 360f),
+    FxSpec("flanger_phase_offset", 0f, 1f, 1f / 3f, units = "°", mult = 360f),
     // PHASER
     FxSpec("phaser_dry_wet", 0f, 1f, 0f, units = "%", mult = 100f),
     FxSpec("phaser_feedback", 0f, 1f, 0.5f, units = "%", mult = 100f),
     FxSpec("phaser_center", 8f, 136f, 0.5625f, hz = true),
     FxSpec("phaser_mod_depth", 0f, 48f, 0.5f, units = " semitones"),
     FxSpec("phaser_frequency", -5f, 2f, 2f / 7f, FxScale.EXP, " secs", invert = true),
-    FxSpec("phaser_blend", 0f, 2f, 0.5f),
-    FxSpec("phaser_phase_offset", 0f, 1f, 1f / 3f, mult = 360f),
+    FxSpec("phaser_blend", 0f, 2f, 0.5f, units = "%", mult = 50f),
+    FxSpec("phaser_phase_offset", 0f, 1f, 1f / 3f, units = "°", mult = 360f),
     // REVERB
     FxSpec("reverb_dry_wet", 0f, 1f, 0f, units = "%", mult = 100f),
     FxSpec("reverb_size", 0f, 1f, 0.5f, units = "%", mult = 100f),
     FxSpec("reverb_decay_time", -6f, 6f, 0.5f, FxScale.EXP, " secs"),
     FxSpec("reverb_chorus_amount", 0f, 1f, 0.2236f, FxScale.QUAD, "%", 100f),
     FxSpec("reverb_chorus_frequency", -8f, 3f, 6f / 11f, FxScale.EXP, " Hz"),
-    FxSpec("reverb_delay", 0f, 0.3f, 0f, units = " secs"),
+    FxSpec("reverb_delay", 0f, 0.3f, 0f, units = " ms", mult = 1000f),
     FxSpec("reverb_pre_low_cutoff", 0f, 128f, 0f, hz = true),
     FxSpec("reverb_pre_high_cutoff", 0f, 128f, 110f / 128f, hz = true),
     FxSpec("reverb_low_shelf_cutoff", 0f, 128f, 0f, hz = true),
@@ -230,6 +231,39 @@ private val FX_SPECS: Map<String, FxSpec> = listOf(
     FxSpec("reverb_high_shelf_cutoff", 0f, 128f, 90f / 128f, hz = true),
     FxSpec("reverb_high_shelf_gain", -6f, 0f, 5f / 6f, units = " dB"),
 ).associateBy { it.name }
+
+/** KnobReal de cada parámetro de FX: lectura y diálogo de doble tap en la misma unidad real que muestra Vital. */
+private val FX_REALS: Map<String, KnobReal> = FX_SPECS.mapValues { it.value.toKnobReal() }
+
+/** Inversa de [fxDisplayValue]: valor mostrado → valor RAW del motor. */
+private fun fxRawFromDisplay(spec: FxSpec, display: Float): Float {
+    if (spec.hz) return fxHzToMidi(display.coerceAtLeast(1e-3f))
+    var v = display / spec.mult
+    if (spec.invert) v = 1f / v.coerceAtLeast(1e-9f)
+    return when (spec.scale) {
+        FxScale.QUAD -> sqrt(v.coerceAtLeast(0f))
+        FxScale.EXP -> ln(v.coerceAtLeast(1e-9f)) / ln(2f)
+        FxScale.LIN -> v
+    }
+}
+
+private fun FxSpec.toKnobReal(): KnobReal {
+    val spec = this
+    val a = fxDisplayValue(spec, 0f)
+    val b = fxDisplayValue(spec, 1f)
+    val lo = min(a, b)
+    val hi = max(a, b)
+    val span = hi - lo
+    val unit = if (spec.hz) "Hz" else spec.units.trim().replace("secs", "s").replace("semitones", "st")
+    val decimals = if (spec.hz) 1 else if (span >= 100f) 0 else if (span >= 10f) 1 else if (span >= 1f) 2 else 3
+    val text: (Float) -> String = if (spec.hz) { ::knobHzText } else { { v: Float -> fxFormat(v, spec.units) } }
+    return KnobReal(
+        lo, hi, unit, decimals, null,
+        { fxDisplayValue(spec, it) },
+        { ((fxRawFromDisplay(spec, it) - spec.lo) / (spec.hi - spec.lo)).coerceIn(0f, 1f) },
+        text,
+    )
+}
 
 /** Parámetros enteros / interruptores que se copian tal cual desde el motor. */
 private val FX_INT_PARAMS = listOf(
@@ -687,9 +721,6 @@ private fun fxDisplayValue(spec: FxSpec, ui: Float): Float {
     return v * spec.mult
 }
 
-private fun fxText(spec: FxSpec, ui: Float): String =
-    fxFormat(fxDisplayValue(spec, ui), if (spec.hz) " Hz" else spec.units)
-
 /** Nombre de tempo (strings::kSyncedFrequencyNames); Vital marca dotted / triplets con un icono, aquí con sufijo. */
 private fun fxTempoText(sync: Int, tempo: Int): String =
     fxTempoNames.getOrElse(tempo) { "?" } + when (sync) { 2 -> "."; 3 -> "T"; else -> "" }
@@ -731,7 +762,7 @@ private fun FxKnob(
         size = size,
         color = color,
         modDestination = modDest,
-        valueText = fxText(spec, value),
+        real = FX_REALS.getValue(param),
         showsValue = true,
     )
 }
@@ -768,6 +799,13 @@ private fun FxFreqKnob(
             size = size,
             color = color,
             valueText = fxTempoText(sync, tempo),
+            real = KnobReal(
+                tempoMin.toFloat(), tempoMax.toFloat(), "", 0,
+                (tempoMin..tempoMax).joinToString(" · ") { "$it = ${fxTempoNames.getOrElse(it) { "?" }}" },
+                { tempoMin + (it.coerceIn(0f, 1f) * span).roundToInt().toFloat() },
+                { ((it.roundToInt() - tempoMin) / span.toFloat()).coerceIn(0f, 1f) },
+                { fxTempoText(sync, it.roundToInt()) },
+            ),
             showsValue = true,
         )
     }
@@ -1306,16 +1344,24 @@ private fun DistortionControls(fx: VitalEffectID) {
 
 /** Perilla por banda: valor RAW del motor (umbral dB, ratio, ganancia dB) mapeado a 0..1. */
 @Composable
-private fun CompKnob(label: String, key: String, lo: Float, hi: Float, color: Color, units: String = "") {
+private fun CompKnob(label: String, key: String, lo: Float, hi: Float, color: Color, units: String = "", mult: Float = 1f) {
     val synth = LocalSynth.current
     val raw = synth.f(key, COMP_DEFAULTS[key] ?: lo)
+    val span = abs(hi - lo) * mult
+    val real = KnobReal(
+        lo * mult, hi * mult, units.trim(), if (span >= 100f) 0 else 1, null,
+        { (lo + it.coerceIn(0f, 1f) * (hi - lo)) * mult },
+        { (((it / mult) - lo) / (hi - lo)).coerceIn(0f, 1f) },
+        { fxFormat(it, units) },
+    )
     VitalKnob(
         label = label,
         value = ((raw - lo) / (hi - lo)).coerceIn(0f, 1f),
         onValueChange = { v -> synth.setF(key, lo + v.coerceIn(0f, 1f) * (hi - lo)) },
         size = 32.dp,
         color = color,
-        valueText = fxFormat(raw, units),
+        valueText = fxFormat(raw * mult, units),
+        real = real,
         showsValue = true,
     )
 }
@@ -1340,11 +1386,11 @@ private fun CompressorBandColumn(band: String, title: String, color: Color, modi
         ) { Txt(title, size = 9f, color = VC.bodyText, letterSpacing = 1f) }
         Row(horizontalArrangement = Arrangement.spacedBy(4.dp)) {
             CompKnob("UP TH", "compressor_${band}_upper_threshold", -80f, 0f, color, " dB")
-            CompKnob("UP RT", "compressor_${band}_upper_ratio", 0f, 1f, color)
+            CompKnob("UP RT", "compressor_${band}_upper_ratio", 0f, 1f, color, "%", 100f)
         }
         Row(horizontalArrangement = Arrangement.spacedBy(4.dp)) {
             CompKnob("LO TH", "compressor_${band}_lower_threshold", -80f, 0f, color, " dB")
-            CompKnob("LO RT", "compressor_${band}_lower_ratio", -1f, 1f, color)
+            CompKnob("LO RT", "compressor_${band}_lower_ratio", -1f, 1f, color, "%", 100f)
         }
         CompKnob("GAIN", "compressor_${band}_gain", -30f, 30f, color, " dB")
     }
@@ -1453,27 +1499,27 @@ private fun OttCard() {
             VitalKnob(
                 label = "DEPTH", value = depth,
                 onValueChange = { synth.setF("compressor_mix", it.coerceIn(0f, 1f)) },
-                size = 40.dp, color = color, valueText = pctText(depth), showsValue = true,
+                size = 40.dp, color = color, valueText = pctText(depth), real = KnobReal.percent(), showsValue = true,
             )
             VitalKnob(
                 label = "TIME", value = time, onValueChange = { setOttUi("ott_time", it) },
-                size = 40.dp, color = color, valueText = pctText(time), showsValue = true,
+                size = 40.dp, color = color, valueText = pctText(time), real = KnobReal.percent(), showsValue = true,
             )
             VitalKnob(
                 label = "UPWARD", value = upward, onValueChange = { setOttUi("ott_upward", it) },
-                size = 40.dp, color = color, valueText = pctText(upward), showsValue = true,
+                size = 40.dp, color = color, valueText = pctText(upward), real = KnobReal.percent(), showsValue = true,
             )
             VitalKnob(
                 label = "DOWNWARD", value = downward, onValueChange = { setOttUi("ott_downward", it) },
-                size = 40.dp, color = color, valueText = pctText(downward), showsValue = true,
+                size = 40.dp, color = color, valueText = pctText(downward), real = KnobReal.percent(), showsValue = true,
             )
             VitalKnob(
                 label = "IN GAIN", value = inGain, onValueChange = { setOttUi("ott_in", it) },
-                size = 40.dp, color = color, valueText = dbText(inGain), showsValue = true,
+                size = 40.dp, color = color, valueText = dbText(inGain), real = KnobReal.linear(-12f, 12f, "dB", 1), showsValue = true,
             )
             VitalKnob(
                 label = "OUT GAIN", value = outGain, onValueChange = { setOttUi("ott_out", it) },
-                size = 40.dp, color = color, valueText = dbText(outGain), showsValue = true,
+                size = 40.dp, color = color, valueText = dbText(outGain), real = KnobReal.linear(-12f, 12f, "dB", 1), showsValue = true,
             )
         }
     }

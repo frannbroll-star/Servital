@@ -56,7 +56,9 @@ import kotlinx.coroutines.withContext
 import org.json.JSONArray
 import java.util.Locale
 import kotlin.math.abs
+import kotlin.math.ln
 import kotlin.math.max
+import kotlin.math.pow
 import kotlin.math.roundToInt
 
 /* ═════════════════════════════════════════════════════════════════════
@@ -95,6 +97,24 @@ import kotlin.math.roundToInt
 
 private fun mxShort(name: String): String =
     name.replace("macro_control_", "macro_").replace("oscillator_", "osc_")
+
+/** Fuentes auxiliares seleccionables por fila ("" = NONE). */
+private val mxAuxSources = listOf(
+    "", "mod_wheel",
+    "macro_control_1", "macro_control_2", "macro_control_3", "macro_control_4",
+    "velocity",
+    "lfo_1", "lfo_2", "lfo_3", "lfo_4",
+)
+
+private fun mxAuxLabel(name: String): String =
+    if (name.isEmpty()) "NONE"
+    else name.replace("macro_control_", "MACRO ").replace("lfo_", "LFO ").replace('_', ' ').uppercase()
+
+/** aux / aux_source del JSON del motor (si lo informa); "" = NONE. */
+private fun mxAuxOf(o: org.json.JSONObject): String {
+    val v = o.optString("aux", o.optString("aux_source", ""))
+    return if (v == "null" || v == "none") "" else v
+}
 
 private fun mxPercent(amount: Float): String {
     val p = (amount * 100f).roundToInt()
@@ -164,6 +184,8 @@ private data class MxRow(
     val bypass: Boolean = false,
     val power: Float = 0f,
     val index: Int = -1,
+    val aux: String = "",
+    val invert: Boolean = false,
 ) {
     val key: String get() = "$source>$destination"
 }
@@ -182,6 +204,7 @@ private fun mxMerge(synth: SynthState, json: String): List<MxRow>? {
         val src = o.optString("source", "")
         val dst = o.optString("destination", "")
         if (src.isEmpty() || dst.isEmpty()) continue
+        if (dst.startsWith("modulation_")) continue // conexión aux: va plegada en la fila de su slot
         if (filterFormantYDestRegex.matches(dst)) continue // compañera interna de formant_x (la mueve SynthState)
         val engineAmount = o.optDouble("amount", 0.0).toFloat()
         val conn = pinned.firstOrNull { it.source == src && it.destination == dst }
@@ -201,11 +224,14 @@ private fun mxMerge(synth: SynthState, json: String): List<MxRow>? {
                 bypass = bypass,
                 power = o.optDouble("power", 0.0).toFloat().coerceIn(-1f, 1f),
                 index = o.optInt("index", -1),
+                aux = mxAuxOf(o),
+                invert = o.optBoolean("invert", false),
             )
         }
     }
     // Una fila que el usuario creó no se pierde porque el motor la omita (monto 0 = desconectada).
     for (c in pinned) {
+        if (c.destination.startsWith("modulation_")) continue
         if (result.none { it.source == c.source && it.destination == c.destination }) {
             result += MxRow(c.source, c.destination, c.amount, c.bipolar, false, c.bypass, 0f, -1)
         }
@@ -306,7 +332,10 @@ fun MatrixTabFull() {
     var engineDests by remember { mutableStateOf<List<String>>(emptyList()) }
 
     suspend fun refreshNow() {
-        val json = withContext(Dispatchers.Default) { synth.readEngineModulations() } ?: return
+        // SerumBridge.matrixRowsJSON: aux_source / invert ya plegados en su fila y monto lógico (sin el signo de INVERT).
+        val json = withContext(Dispatchers.Default) {
+            (try { SerumBridge.matrixRowsJSON() } catch (_: Throwable) { null }) ?: synth.readEngineModulations()
+        } ?: return
         mxMerge(synth, json)?.let { rows = it }
     }
 
@@ -327,7 +356,7 @@ fun MatrixTabFull() {
         withContext(Dispatchers.Default) {
             engineSources = MxNative.names(synth.engine, "modulationSourceNames")
             engineDests = MxNative.names(synth.engine, "modulationDestinationNames")
-                .filterNot { filterFormantYDestRegex.matches(it) }
+                .filterNot { filterFormantYDestRegex.matches(it) || it.startsWith("modulation_") } // los modulation_N_* son los aux (van plegados en su fila)
         }
         refreshNow()
         while (true) {
@@ -342,6 +371,9 @@ fun MatrixTabFull() {
     val destinations = remember(rows, engineDests) {
         (if (engineDests.isNotEmpty()) engineDests else mxFallbackDestinations).plus(rows.map { it.destination }).distinct()
     }
+
+    // Una fuente no puede conectarse a sí misma (p. ej. macro_control_1 -> macro_control_1).
+    val addDestinations = remember(destinations, addSource) { destinations.filter { it != addSource } }
 
     val q = filter.trim().lowercase()
     val visible = if (q.isEmpty()) rows else rows.filter {
@@ -370,6 +402,18 @@ fun MatrixTabFull() {
         if (!MxNative.callFloat(synth.engine, "setModulationPower", p, row.source, row.destination)) {
             sendCtl(row, "power", p * 10f)
         }
+    }
+
+    /** AUX: SerumBridge.matrixSetAux(fuente, destino, aux) ("" = NONE; conserva la curva del aux). false = no se aplicó. */
+    fun sendAux(row: MxRow, aux: String) {
+        val ok = try { SerumBridge.matrixSetAux(row.source, row.destination, aux) } catch (_: Throwable) { false }
+        if (ok) patch(row.key) { it.copy(aux = aux) }
+    }
+
+    /** INV: SerumBridge.matrixSetInvert(fuente, destino, invertir): el motor recibe el monto con el signo cambiado. */
+    fun sendInvert(row: MxRow, v: Boolean) {
+        patch(row.key) { it.copy(invert = v) }
+        try { SerumBridge.matrixSetInvert(row.source, row.destination, v) } catch (_: Throwable) {}
     }
 
     Panel(Modifier.fillMaxSize()) {
@@ -433,7 +477,7 @@ fun MatrixTabFull() {
 
             // ── Etiquetas de columna + lista (con scroll horizontal si el panel es angosto) ──
             BoxWithConstraints(Modifier.weight(1f).fillMaxWidth()) {
-                val contentWidth = maxWidth.coerceAtLeast(470.dp)
+                val contentWidth = maxWidth.coerceAtLeast(600.dp)
                 Box(Modifier.fillMaxSize().horizontalScroll(rememberScrollState())) {
                     Column(Modifier.width(contentWidth).fillMaxHeight()) {
                         Row(
@@ -451,6 +495,8 @@ fun MatrixTabFull() {
                             MxColLabel("MORPH", Modifier.width(52.dp), TextAlign.Center)
                             MxColLabel("AMOUNT", Modifier.weight(1f), TextAlign.Center)
                             MxColLabel("DESTINATION", Modifier.weight(1f), TextAlign.Start)
+                            MxColLabel("AUX", Modifier.width(84.dp), TextAlign.Center)
+                            MxColLabel("INV", Modifier.width(28.dp), TextAlign.Center)
                             Spacer(Modifier.width(28.dp))
                         }
 
@@ -504,8 +550,23 @@ fun MatrixTabFull() {
                                             touch()
                                             patch(row.key) { it.copy(amount = a) }
                                             synth.setModAmount(row.source, row.destination, a)
+                                            if (row.invert) {
+                                                // INVERT: el motor recibe el monto con el signo cambiado (matrixSetAmount lo aplica).
+                                                val engineAmount = engineModAmount(a, row.destination, synth.modDistType(row.destination))
+                                                try { SerumBridge.matrixSetAmount(row.source, row.destination, engineAmount) } catch (_: Throwable) {}
+                                            }
                                         },
                                         onAmountEnd = { refreshSoon() },
+                                        onAux = { a ->
+                                            touch()
+                                            sendAux(row, a)
+                                            refreshSoon()
+                                        },
+                                        onInvert = {
+                                            touch()
+                                            sendInvert(row, !row.invert)
+                                            refreshSoon()
+                                        },
                                         onDelete = {
                                             touch()
                                             synth.removeMod(row.source, row.destination)
@@ -538,11 +599,13 @@ fun MatrixTabFull() {
                         .clip(RoundedCornerShape(4.dp))
                         .background(VC.modTeal)
                         .tap {
-                            touch()
-                            synth.setModAmount(addSource, addDest, 0.5f)
-                            val exists = rows.any { it.source == addSource && it.destination == addDest }
-                            if (!exists) rows = rows + MxRow(addSource, addDest, 0.5f)
-                            refreshSoon()
+                            if (addSource != addDest) {
+                                touch()
+                                synth.setModAmount(addSource, addDest, 0.5f)
+                                val exists = rows.any { it.source == addSource && it.destination == addDest }
+                                if (!exists) rows = rows + MxRow(addSource, addDest, 0.5f)
+                                refreshSoon()
+                            }
                         }
                         .padding(horizontal = 14.dp, vertical = 8.dp),
                 )
@@ -551,10 +614,17 @@ fun MatrixTabFull() {
     }
 
     if (pickSource) {
-        MxPickerDialog("SOURCE", sources, addSource, { addSource = it; pickSource = false }) { pickSource = false }
+        MxPickerDialog(
+            "SOURCE", sources, addSource,
+            {
+                addSource = it
+                if (addDest == it) addDest = destinations.firstOrNull { d -> d != it } ?: addDest
+                pickSource = false
+            },
+        ) { pickSource = false }
     }
     if (pickDest) {
-        MxPickerDialog("DESTINATION", destinations, addDest, { addDest = it; pickDest = false }) { pickDest = false }
+        MxPickerDialog("DESTINATION", addDestinations, addDest, { addDest = it; pickDest = false }) { pickDest = false }
     }
 }
 
@@ -586,6 +656,7 @@ private fun MxPickerDialog(
     items: List<String>,
     current: String,
     onPick: (String) -> Unit,
+    label: (String) -> String = ::mxShort,
     onDismiss: () -> Unit,
 ) {
     var q by remember { mutableStateOf("") }
@@ -628,7 +699,7 @@ private fun MxPickerDialog(
             LazyColumn(Modifier.weight(1f).fillMaxWidth()) {
                 items(list, key = { it }) { name ->
                     Txt(
-                        text = mxShort(name),
+                        text = label(name),
                         size = 10f,
                         color = if (name == current) VC.accent else VC.bodyText,
                         mono = true,
@@ -652,9 +723,18 @@ private fun MxRowView(
     onPower: (Float) -> Unit,
     onAmount: (Float) -> Unit,
     onAmountEnd: () -> Unit,
+    onAux: (String) -> Unit,
+    onInvert: () -> Unit,
     onDelete: () -> Unit,
 ) {
     val shape = RoundedCornerShape(4.dp)
+    var amountEdit by remember { mutableStateOf(false) }
+    var auxPick by remember { mutableStateOf(false) }
+    // El AUX no puede ser el destino de la propia fila (auto-conexión); si el motor trae otro, se conserva visible.
+    val auxItems = remember(row.destination, row.aux) {
+        val base = mxAuxSources.filter { it != row.destination }
+        if (row.aux.isNotEmpty() && row.aux !in base) base + row.aux else base
+    }
     Row(
         Modifier
             .fillMaxWidth()
@@ -711,18 +791,47 @@ private fun MxRowView(
                 onValueChange = { v -> onPower((v * 2f - 1f).coerceIn(-1f, 1f)) },
                 size = 28.dp,
                 color = VC.gold,
+                real = KnobReal.linear(-100f, 100f, "%", 0),
+                showsValue = true,
             )
         }
 
         // Amount (-100 % … +100 %)
         Column(Modifier.weight(1f), horizontalAlignment = Alignment.CenterHorizontally, verticalArrangement = Arrangement.spacedBy(2.dp)) {
-            MxAmountSlider(row.amount, onAmount, onAmountEnd)
-            Txt(mxPercent(row.amount), size = 9f, color = VC.labelText, weight = FontWeight.Medium, mono = true)
+            MxAmountSlider(row.amount, onAmount, onAmountEnd, onExact = { amountEdit = true })
+            Txt(
+                mxPercent(row.amount), size = 9f, color = VC.labelText, weight = FontWeight.Medium, mono = true,
+                modifier = Modifier.pointerInput(Unit) { detectTapGestures(onDoubleTap = { amountEdit = true }) },
+            )
         }
 
         Txt(
             mxShort(row.destination), size = 10f, color = VC.accent, weight = FontWeight.SemiBold, mono = true,
             modifier = Modifier.weight(1f),
+        )
+
+        // Fuente auxiliar (AUX)
+        Txt(
+            mxAuxLabel(row.aux), size = 8f,
+            color = if (row.aux.isEmpty()) VC.labelText else Color.Black,
+            weight = FontWeight.SemiBold, mono = true, align = TextAlign.Center,
+            modifier = Modifier
+                .width(84.dp)
+                .clip(RoundedCornerShape(3.dp))
+                .background(if (row.aux.isEmpty()) VC.bodyHeading else VC.gold)
+                .tap { auxPick = true }
+                .padding(vertical = 5.dp),
+        )
+
+        // Inversión (INV)
+        Txt(
+            "INV", size = 8f, color = if (row.invert) Color.Black else VC.labelText, align = TextAlign.Center,
+            modifier = Modifier
+                .width(28.dp)
+                .clip(RoundedCornerShape(3.dp))
+                .background(if (row.invert) VC.accent else VC.bodyHeading)
+                .tap(onInvert)
+                .padding(vertical = 5.dp),
         )
 
         // Eliminar fila
@@ -735,11 +844,28 @@ private fun MxRowView(
             contentAlignment = Alignment.Center,
         ) { Txt("✕", size = 10f, color = VC.labelText) }
     }
+    if (amountEdit) {
+        ExactValueDialog(
+            title = "AMOUNT · ${mxShort(row.source)} → ${mxShort(row.destination)}",
+            unit = "%", lo = -100f, hi = 100f, decimals = 0,
+            initial = row.amount * 100f,
+            hint = "Monto de la modulación (-100…+100 %).",
+            onApply = { onAmount((it / 100f).coerceIn(-1f, 1f)); onAmountEnd() },
+            onDismiss = { amountEdit = false },
+        )
+    }
+    if (auxPick) {
+        MxPickerDialog(
+            "AUX · ${mxShort(row.source)} → ${mxShort(row.destination)}", auxItems, row.aux,
+            { onAux(it); auxPick = false },
+            label = ::mxAuxLabel,
+        ) { auxPick = false }
+    }
 }
 
 /** Deslizador bipolar -1…1 con marca en el centro. Cerca de 0 se ajusta a 0 exacto. */
 @Composable
-private fun MxAmountSlider(amount: Float, onChange: (Float) -> Unit, onEnd: () -> Unit) {
+private fun MxAmountSlider(amount: Float, onChange: (Float) -> Unit, onEnd: () -> Unit, onExact: () -> Unit) {
     val synth = LocalSynth.current
     fun toAmount(x: Float, w: Float): Float {
         val v = ((x / w.coerceAtLeast(1f)) * 2f - 1f).coerceIn(-1f, 1f)
@@ -750,10 +876,13 @@ private fun MxAmountSlider(amount: Float, onChange: (Float) -> Unit, onEnd: () -
             .fillMaxWidth()
             .height(18.dp)
             .pointerInput(Unit) {
-                detectTapGestures(onTap = { pos ->
-                    onChange(toAmount(pos.x, size.width.toFloat()))
-                    onEnd()
-                })
+                detectTapGestures(
+                    onDoubleTap = { onExact() },
+                    onTap = { pos ->
+                        onChange(toAmount(pos.x, size.width.toFloat()))
+                        onEnd()
+                    },
+                )
             }
             .pointerInput(Unit) {
                 detectHorizontalDragGestures(
@@ -807,6 +936,50 @@ private val ADV_SPECS: Map<String, AdvSpec> = buildList {
     add(AdvSpec("pitch_bend_range", 0f, 48f, 2f / 48f))
 }.associateBy { it.name }
 
+/** Segundos de glide para un valor de UI 0..1: el motor guarda log2(s) en -10…4 (portamento_time), es decir 2^x segundos. */
+private fun advGlideSeconds(ui: Float): Float = 2f.pow(-10f + 14f * ui.coerceIn(0f, 1f))
+
+private fun advGlideText(sec: Float): String =
+    if (sec < 1f) String.format(Locale.US, "%.1f ms", sec * 1000f) else String.format(Locale.US, "%.2f s", sec)
+
+/** Unidad real de cada parámetro de Advanced: lo que se lee debajo del knob y lo que se escribe con doble tap. */
+private fun advRealFor(spec: AdvSpec): KnobReal {
+    val key = Regex("^osc_\\d_").replace(spec.name, "")
+    return when {
+        spec.name == "portamento_time" -> KnobReal(
+            2f.pow(-10f), 2f.pow(4f), "s", 3, null,
+            { advGlideSeconds(it) },
+            { ((ln(it.coerceAtLeast(1e-6f)) / ln(2f) + 10f) / 14f).coerceIn(0f, 1f) },
+            ::advGlideText,
+        )
+        spec.name == "voice_tune" -> KnobReal.linear(-100f, 100f, "ct", 0)          // voice_tune −1…1 st = ±100 cents
+        spec.name == "pitch_bend_range" -> KnobReal(                              // kIndexed 0…48: semitonos enteros
+            0f, 48f, "st", 0, null,
+            { (it.coerceIn(0f, 1f) * 48f).roundToInt().toFloat() },
+            { (it.roundToInt() / 48f).coerceIn(0f, 1f) },
+        )
+        key == "unison_detune" -> KnobReal(                                         // kQuadratic: Vital muestra valor² en % (0…100 %)
+            0f, 100f, "%", 1, null,
+            { val r = spec.lo + it.coerceIn(0f, 1f) * (spec.hi - spec.lo); r * r },
+            { ((kotlin.math.sqrt(it.coerceAtLeast(0f)) - spec.lo) / (spec.hi - spec.lo)).coerceIn(0f, 1f) },
+        )
+        key == "wave_frame" -> KnobReal(                                           // UI × 256, tope 255
+            spec.lo, spec.cap, "", 0, null,
+            { (spec.lo + it.coerceIn(0f, 1f) * (spec.hi - spec.lo)).coerceAtMost(spec.cap) },
+            { ((it - spec.lo) / (spec.hi - spec.lo)).coerceIn(0f, 1f) },
+        )
+        key == "detune_range" -> KnobReal.linear(spec.lo, spec.hi, "st", 1)
+        key == "phase" -> KnobReal.linear(0f, 360f, "°", 0)
+        key == "frame_spread" -> KnobReal.percent()                                 // Uni WT Pos 0…100 % (= 0…128 frames)
+        key == "distortion_spread" -> KnobReal.linear(-100f, 100f, "%", 0)         // Uni Warp ±100 % (= ±0.5)
+        key == "spectral_morph_amount" || key == "stereo_spread" || key == "random_phase" || key == "unison_blend" ->
+            KnobReal.percent()
+        else -> KnobReal.linear(spec.lo, spec.hi, "", 2)                            // unison_detune 0…10, detune_power -5…5
+    }
+}
+
+private val ADV_REALS: Map<String, KnobReal> = ADV_SPECS.mapValues { advRealFor(it.value) }
+
 private val advSpectralMorphNames = listOf(
     "NONE", "VOC", "FORM", "HARM", "INH", "SMEAR", "RAND", "LP", "HP", "DISP", "SHEP", "SKEW",
 )
@@ -843,8 +1016,6 @@ private fun AdvKnob(
     color: Color = VC.accent,
     size: Dp = 34.dp,
     modDest: String? = null,
-    unit: String = "",
-    showsValue: Boolean = false,
 ) {
     val synth = LocalSynth.current
     val spec = ADV_SPECS.getValue(param)
@@ -854,34 +1025,53 @@ private fun AdvKnob(
         value = ui,
         onValueChange = { v ->
             val c = v.coerceIn(0f, 1f)
-            synth.setF(param, c, (spec.lo + c * (spec.hi - spec.lo)).coerceAtMost(spec.cap))
+            val raw = (spec.lo + c * (spec.hi - spec.lo)).coerceAtMost(spec.cap)
+            if (param == "pitch_bend_range") { // parámetro indexado: solo semitonos enteros
+                val n = raw.roundToInt().toFloat()
+                synth.setF(param, n / (spec.hi - spec.lo), n)
+            } else {
+                synth.setF(param, c, raw)
+            }
         },
         size = size,
         color = color,
         modDestination = modDest,
-        minValue = if (unit.isEmpty()) 0f else spec.lo,
-        maxValue = if (unit.isEmpty()) 1f else spec.hi,
-        unit = unit,
-        showsValue = showsValue,
-        valueText = if (unit.isEmpty()) null else String.format(Locale.US, "%.1f %s", spec.lo + ui * (spec.hi - spec.lo), unit),
+        real = ADV_REALS.getValue(param),
+        showsValue = true,
     )
 }
 
+/** Edición numérica exacta (doble tap sobre el valor) de un stepper entero: [lo]…[hi]. */
+private class AdvExact(val lo: Int, val hi: Int, val value: Int, val onApply: (Int) -> Unit)
+
 @Composable
-private fun AdvStepper(label: String, text: String, onMinus: () -> Unit, onPlus: () -> Unit, textWidth: Dp = 34.dp) {
+private fun AdvStepper(
+    label: String, text: String, onMinus: () -> Unit, onPlus: () -> Unit, textWidth: Dp = 34.dp,
+    exact: AdvExact? = null,
+) {
+    var editOpen by remember { mutableStateOf(false) }
     Column(horizontalAlignment = Alignment.CenterHorizontally, verticalArrangement = Arrangement.spacedBy(4.dp)) {
-        Txt(label, size = 8f, color = VC.labelText, weight = FontWeight.Normal)
+        val editTap = Modifier.pointerInput(Unit) { detectTapGestures(onDoubleTap = { if (exact != null) editOpen = true }) }
+        Txt(label, size = 8f, color = VC.labelText, weight = FontWeight.Normal, modifier = editTap)
         Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(4.dp)) {
             Box(
                 Modifier.size(22.dp).clip(RoundedCornerShape(3.dp)).background(VC.bodyHeading).tap(onMinus),
                 contentAlignment = Alignment.Center,
             ) { Txt("−", size = 12f, color = VC.bodyText) }
-            Txt(text, size = 12f, color = VC.bodyText, mono = true, align = TextAlign.Center, modifier = Modifier.width(textWidth))
+            Txt(text, size = 12f, color = VC.bodyText, mono = true, align = TextAlign.Center, modifier = Modifier.width(textWidth).then(editTap))
             Box(
                 Modifier.size(22.dp).clip(RoundedCornerShape(3.dp)).background(VC.bodyHeading).tap(onPlus),
                 contentAlignment = Alignment.Center,
             ) { Txt("+", size = 12f, color = VC.bodyText) }
         }
+    }
+    if (editOpen && exact != null) {
+        ExactValueDialog(
+            title = label, unit = "", lo = exact.lo.toFloat(), hi = exact.hi.toFloat(), decimals = 0,
+            initial = exact.value.toFloat(),
+            onApply = { exact.onApply(it.roundToInt().coerceIn(exact.lo, exact.hi)) },
+            onDismiss = { editOpen = false },
+        )
     }
 }
 
@@ -975,7 +1165,7 @@ private fun VoiceSettingsCard() {
                     }
                 }
 
-                AdvStepper("POLYPHONY", "$poly", { setPoly(poly - 1) }, { setPoly(poly + 1) }, 28.dp)
+                AdvStepper("POLYPHONY", "$poly", { setPoly(poly - 1) }, { setPoly(poly + 1) }, 28.dp, AdvExact(1, 32, poly) { setPoly(it) })
 
                 // PRIORITY
                 Column(verticalArrangement = Arrangement.spacedBy(4.dp)) {
@@ -1000,6 +1190,7 @@ private fun VoiceSettingsCard() {
                     value = glide,
                     onValueChange = { v -> val c = v.coerceIn(0f, 1f); s.setF("portamento_time", c, -10f + 14f * c) },
                     size = 34.dp, color = VC.accent, modDestination = "portamento_time",
+                    real = ADV_REALS.getValue("portamento_time"), showsValue = true,
                 )
 
                 Column(horizontalAlignment = Alignment.CenterHorizontally, verticalArrangement = Arrangement.spacedBy(4.dp)) {
@@ -1019,6 +1210,7 @@ private fun VoiceSettingsCard() {
                     { s.setF("voice_transpose", ((octave - 1).coerceIn(-4, 4) * 12).toFloat()) },
                     { s.setF("voice_transpose", ((octave + 1).coerceIn(-4, 4) * 12).toFloat()) },
                     30.dp,
+                    AdvExact(-4, 4, octave) { s.setF("voice_transpose", (it.coerceIn(-4, 4) * 12).toFloat()) },
                 )
 
                 // TUNING = voice_tune −1…1 (±100 cents)
@@ -1027,11 +1219,12 @@ private fun VoiceSettingsCard() {
                     value = tune,
                     onValueChange = { v -> val c = v.coerceIn(0f, 1f); s.setF("voice_tune", c, c * 2f - 1f) },
                     size = 34.dp, color = VC.gold,
-                    valueText = String.format(Locale.US, "%+.0f ct", cents), showsValue = true,
+                    valueText = String.format(Locale.US, "%+.0f ct", cents),
+                    real = ADV_REALS.getValue("voice_tune"), showsValue = true,
                 )
 
                 // PITCH BEND RANGE 0…48 st
-                AdvKnob("PB RANGE", "pitch_bend_range", VC.gold, unit = "st", showsValue = true)
+                AdvKnob("PB RANGE", "pitch_bend_range", VC.gold)
             }
         }
     }
@@ -1046,7 +1239,6 @@ private fun OscAdvancedCard(n: Int) {
     val voices = s.i(k("unison_voices"), 1).coerceIn(1, 16)
     val noteTrack = s.b(k("midi_track"), true)
     val hiRes = s.b(k("smooth_interpolation"))
-    val blend = s.f(k("unison_blend"), 0.8f)
 
     Panel(Modifier.fillMaxWidth()) {
         Column {
@@ -1073,30 +1265,19 @@ private fun OscAdvancedCard(n: Int) {
                     { s.setI(k("unison_voices"), (voices - 1).coerceAtLeast(1)) },
                     { s.setI(k("unison_voices"), (voices + 1).coerceAtMost(16)) },
                     28.dp,
+                    AdvExact(1, 16, voices) { s.setI(k("unison_voices"), it.coerceIn(1, 16)) },
                 )
 
                 AdvKnob("DETUNE", k("unison_detune"), modDest = k("unison_detune"))
                 AdvKnob("DETUNE PWR", k("detune_power"), modDest = k("detune_power"))
-                AdvKnob("DET RANGE", k("detune_range"), modDest = k("detune_range"), unit = "st", showsValue = true)
+                AdvKnob("DET RANGE", k("detune_range"), modDest = k("detune_range"))
 
-                Column(horizontalAlignment = Alignment.CenterHorizontally, verticalArrangement = Arrangement.spacedBy(1.dp)) {
-                    AdvKnob("UNI BLEND", k("unison_blend"), modDest = k("unison_blend"))
-                    Txt(percentLabel(blend), size = 8f, color = VC.accent, mono = true)
-                }
+                AdvKnob("UNI BLEND", k("unison_blend"), modDest = k("unison_blend"))
 
                 AdvKnob("ST SPREAD", k("stereo_spread"), modDest = k("stereo_spread"))
 
-                Column(horizontalAlignment = Alignment.CenterHorizontally, verticalArrangement = Arrangement.spacedBy(1.dp)) {
-                    AdvKnob("UNI WT POS", k("frame_spread"), VC.modTeal, modDest = k("frame_spread"))
-                    Txt(percentLabel(s.f(k("frame_spread"), 0f)), size = 8f, color = VC.modTeal, mono = true)
-                }
-                Column(horizontalAlignment = Alignment.CenterHorizontally, verticalArrangement = Arrangement.spacedBy(1.dp)) {
-                    AdvKnob("UNI WARP", k("distortion_spread"), VC.gold, modDest = k("distortion_spread"))
-                    Txt(
-                        String.format(Locale.US, "%+d %%", ((s.f(k("distortion_spread"), 0.5f) * 2f - 1f) * 100f).roundToInt()),
-                        size = 8f, color = VC.gold, mono = true,
-                    )
-                }
+                AdvKnob("UNI WT POS", k("frame_spread"), VC.modTeal, modDest = k("frame_spread"))
+                AdvKnob("UNI WARP", k("distortion_spread"), VC.gold, modDest = k("distortion_spread"))
                 AdvKnob("PHASE", k("phase"), modDest = k("phase"))
                 AdvKnob("RND PHASE", k("random_phase"), VC.modTeal, modDest = k("random_phase"))
 

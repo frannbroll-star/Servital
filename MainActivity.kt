@@ -75,6 +75,7 @@ import androidx.compose.ui.unit.sp
 import androidx.core.view.WindowCompat
 import androidx.core.view.WindowInsetsCompat
 import androidx.core.view.WindowInsetsControllerCompat
+import org.json.JSONArray
 import java.io.ByteArrayOutputStream
 import java.io.File
 import java.io.OutputStream
@@ -105,6 +106,11 @@ interface SynthEngine {
     /** Códigos iOS: 1 TRI · 2 SQ · 3 SIN · 4 SAW */
     fun setLfoShape(index: Int, shape: Int) {}
     fun setLfoTarget(index: Int, target: Int) {}
+    /**
+     * Destino real (ya resuelto según el modelo del filtro: cutoff o formant_x) de la ruta rápida que controla el knob AMT
+     * del LFO [index] (0-based); null si no hay ninguna conectada desde los chips.
+     */
+    fun lfoQuickDestination(index: Int): String? = null
     /** amount == 0 desconecta la modulación. */
     fun setModulation(source: String, destination: String, amount: Float) {}
     /** Asignación rápida desde el botón LINK (amount inicial 0.5). */
@@ -152,12 +158,30 @@ private const val LFO_ROUTE_COUNT = 8
 private const val VOLUME_MAX = 7399.4404f
 
 /** Destinos de los chips de objetivo del LFO (mismo orden que lfoTargetNames en VoiceCards.kt). */
-private val lfoTargetDestinations = listOf(
+internal val lfoTargetDestinations = listOf(
     "filter_1_cutoff", "filter_2_cutoff",
     "osc_1_level", "osc_2_level", "osc_3_level",
     "osc_1_wave_frame", "osc_2_wave_frame", "osc_3_wave_frame",
     "volume", "reverb_dry_wet", "delay_dry_wet",
 )
+
+/** Monto en pantalla (0…1) con el que un chip de objetivo conecta la ruta rápida del LFO. */
+internal const val LFO_QUICK_AMOUNT = 0.35f
+
+/** filter_N_model = 5 es Formant en Vital (filter_map.MODEL_FORMANT): ahí el cutoff no suena y el recorrido va a formant_x. */
+internal const val FILTER_MODEL_FORMANT = 5
+
+private val lfoCutoffDestRegex = Regex("filter_([12])_cutoff")
+private val lfoFormantXDestRegex = Regex("filter_([12])_formant_x")
+
+/**
+ * Destino real de un chip de [lfoTargetDestinations]: F1 CUT / F2 CUT pasan a filter_N_formant_x cuando el filtro N está en
+ * Formant ([filterModel] devuelve el modelo del filtro 1 o 2); el resto de los destinos no cambia.
+ */
+internal fun lfoRouteDestination(base: String, filterModel: (Int) -> Int): String {
+    val filter = lfoCutoffDestRegex.matchEntire(base)?.groupValues?.get(1)?.toInt() ?: return base
+    return if (filterModel(filter) == FILTER_MODEL_FORMANT) "filter_${filter}_formant_x" else base
+}
 
 object SynthHost {
     @Volatile
@@ -174,7 +198,11 @@ class WrapperSynthEngine(
     private val appContext = context.applicationContext
     private var recordingUri: Uri? = null
 
-    /** Destino activo y monto de la ruta rápida de cada LFO (chips de objetivo + knob AMT). */
+    /**
+     * Destino activo (el de lfoTargetDestinations, sin resolver el modelo del filtro) y monto de la ruta rápida de cada LFO
+     * (chips de objetivo + knob AMT). Se resuelve con [lfoDestination] cada vez, así AMT sigue a F1/F2 CUT si el filtro
+     * cambia entre cutoff y Formant.
+     */
     private val lfoTargetDest = arrayOfNulls<String>(LFO_ROUTE_COUNT)
     private val lfoAmount = FloatArray(LFO_ROUTE_COUNT) { if (it == 0) 0.3f else 0f }
     private val lfoAmountRegex = Regex("lfo_([1-8])_amount")
@@ -233,7 +261,10 @@ class WrapperSynthEngine(
         wrapper.setModulationBipolar(bipolar, source, destination)
         wrapper.setModulationStereo(stereo, source, destination)
         wrapper.setModulationBypass(bypass, source, destination)
-        wrapper.setModulationPower(power, source, destination)
+        // env -> osc_N_distortion_amount: listModulationsJSON informa power 0 cuando la curva (-2.0 en FM) es la automática del motor.
+        // Fijar 0 a mano la marcaría como explícita y se perdería la curva de Serum al recargar el preset.
+        val autoCurve = power == 0f && source.startsWith("env_") && destination.endsWith("_distortion_amount")
+        if (!autoCurve) wrapper.setModulationPower(power, source, destination)
     }
 
     override fun noteOn(note: Int, velocity: Float) = wrapper.noteOn(note, velocity)
@@ -255,7 +286,7 @@ class WrapperSynthEngine(
     override fun resetToInit() {
         // Olvidar las rutas rápidas de LFO: si no, mover AMT tras INIT reconecta la ruta vieja.
         for (index in 0 until LFO_ROUTE_COUNT) {
-            lfoTargetDest[index]?.let { wrapper.disconnectModulation("lfo_${index + 1}", it) }
+            lfoTargetDest[index]?.let { routeLfo("lfo_${index + 1}", lfoDestination(it), 0f) }
             lfoTargetDest[index] = null
             lfoAmount[index] = if (index == 0) 0.3f else 0f
         }
@@ -267,23 +298,69 @@ class WrapperSynthEngine(
         wrapper.initLfoShape(index, shape)
     }
 
-    /** Conecta lfo_(index+1) al destino elegido con el monto de AMT; desconecta el destino anterior. */
+    /** Modelo (filter_N_model) del filtro [filter] leído del motor; 0 si no se puede leer. */
+    private fun filterModel(filter: Int): Int = try {
+        wrapper.getParameter("filter_${filter}_model").roundToInt()
+    } catch (_: Throwable) {
+        0
+    }
+
+    /** Destino real de [base] según el modelo actual de los filtros (cutoff ↔ formant_x). */
+    private fun lfoDestination(base: String): String = lfoRouteDestination(base) { filterModel(it) }
+
+    override fun lfoQuickDestination(index: Int): String? =
+        lfoTargetDest.getOrNull(index)?.let { lfoDestination(it) }
+
+    /**
+     * Conecta (o con [ui] = 0 desconecta) la ruta rápida [source] → [destination] con el monto en escala UI (-1…1).
+     * Al motor llega engineModAmount (la escala de filter_map.modulation_routes), la misma que usan los anillos de los
+     * knobs: uiModAmount() de lo que lee el motor devuelve exactamente [ui]. En formant_x se mueve también formant_y
+     * (VoiceCards.sendModulation): mismo paso, con signo negativo en Formant-II (filter_N_style = 1).
+     */
+    private fun routeLfo(source: String, destination: String, ui: Float) {
+        val engineAmount = engineModAmount(ui, destination)
+        setModulation(source, destination, engineAmount)
+        val filter = lfoFormantXDestRegex.matchEntire(destination)?.groupValues?.get(1)?.toInt() ?: return
+        val style = try { wrapper.getParameter("filter_${filter}_style").roundToInt() } catch (_: Throwable) { 0 }
+        setModulation(source, "filter_${filter}_formant_y", if (style == 1) -engineAmount else engineAmount)
+    }
+
+    /**
+     * Toggle de la ruta rápida lfo_(index+1) → destino del chip: si ya está conectada la quita, si no la crea con
+     * [LFO_QUICK_AMOUNT]. F1 CUT / F2 CUT van a formant_x (y formant_y) cuando ese filtro está en Formant.
+     * Las demás modulaciones de ese LFO no se tocan. AMT controla la última ruta creada desde los chips.
+     */
     override fun setLfoTarget(index: Int, target: Int) {
         if (index !in 0 until LFO_ROUTE_COUNT) return
-        val dest = lfoTargetDestinations.getOrNull(target) ?: return
+        val base = lfoTargetDestinations.getOrNull(target) ?: return
+        val dest = lfoDestination(base)
         val source = "lfo_${index + 1}"
-        val previous = lfoTargetDest[index]
-        if (previous != null && previous != dest) setModulation(source, previous, 0f)
-        lfoTargetDest[index] = dest
-        setModulation(source, dest, lfoAmount[index])
+        if (getModulation(source, dest) != 0f) {
+            routeLfo(source, dest, 0f)
+            if (lfoTargetDest[index] == base) lfoTargetDest[index] = null
+        } else {
+            routeLfo(source, dest, LFO_QUICK_AMOUNT)
+            lfoTargetDest[index] = base
+        }
+    }
+
+    /** Monto crudo de la modulación en el motor (0 si no está conectada). */
+    private fun getModulation(source: String, destination: String): Float = try {
+        val mods = JSONArray(wrapper.listModulationsJSON())
+        (0 until mods.length())
+            .mapNotNull { mods.optJSONObject(it) }
+            .firstOrNull { it.optString("source") == source && it.optString("destination") == destination }
+            ?.optDouble("amount", 0.0)?.toFloat() ?: 0f
+    } catch (_: Throwable) {
+        0f
     }
 
     private fun setLfoAmount(index: Int, amount: Float) {
         if (index !in 0 until LFO_ROUTE_COUNT) return
         val clamped = amount.coerceIn(0f, 1f)
         lfoAmount[index] = clamped
-        val dest = lfoTargetDest[index] ?: return
-        setModulation("lfo_${index + 1}", dest, clamped)
+        val base = lfoTargetDest[index] ?: return
+        routeLfo("lfo_${index + 1}", lfoDestination(base), clamped)
     }
 
     override fun getWavetableThumbnail(oscIndex: Int, shape: Int): FloatArray = proceduralWavetable(shape)

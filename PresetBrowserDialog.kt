@@ -82,6 +82,53 @@ fun SynthState.presetToJSON(name: String): JSONObject {
     }
 }
 
+private val modSlotDestRegex = Regex("modulation_(\\d+)_(.+)")
+
+/**
+ * Restaura las modulaciones guardadas por [presetToJSON] (engine.listModulationsJSON).
+ * Esa lista sale ordenada por (fuente, destino), no por slot, y los slots se reasignan en el orden de creación: una fuente
+ * aux (destino modulation_K_amount) apuntaba al slot K de ANTES de guardar. Por eso las rutas se restauran en el orden de
+ * `index` y a cada destino modulation_K_* se le cambia K por el slot que hoy ocupa la ruta principal correspondiente.
+ */
+private fun SynthState.restoreEngineModulations(saved: JSONArray) {
+    var pending = (0 until saved.length()).mapNotNull { saved.optJSONObject(it) }
+        .filter { it.optString("source").isNotBlank() && it.optString("destination").isNotBlank() }
+        .sortedBy { it.optInt("index", Int.MAX_VALUE) }
+    val newSlotOfSaved = HashMap<Int, Int>()   // slot guardado (1-based) -> slot actual (1-based)
+    while (pending.isNotEmpty()) {
+        val deferred = ArrayList<JSONObject>()
+        for (m in pending) {
+            val source = m.optString("source")
+            val savedDest = m.optString("destination")
+            var dest = savedDest
+            val slotDest = modSlotDestRegex.matchEntire(savedDest)
+            if (slotDest != null) {
+                val slot = newSlotOfSaved[slotDest.groupValues[1].toInt()]
+                if (slot == null) { deferred += m; continue }   // su ruta principal aún no se restauró
+                dest = "modulation_${slot}_${slotDest.groupValues[2]}"
+            }
+            engine.restoreModulation(
+                source, dest, m.optDouble("amount", 0.0).toFloat(),
+                m.optBoolean("bipolar", false), m.optBoolean("stereo", false),
+                m.optBoolean("bypass", false), m.optDouble("power", 0.0).toFloat()
+            )
+            val savedIndex = m.optInt("index", -1)
+            if (savedIndex >= 0) {
+                val now = runCatching { JSONArray(engine.listModulationsJSON()) }.getOrNull() ?: continue
+                for (i in 0 until now.length()) {
+                    val r = now.optJSONObject(i) ?: continue
+                    if (r.optString("source") == source && r.optString("destination") == dest) {
+                        newSlotOfSaved[savedIndex + 1] = r.optInt("index", savedIndex) + 1
+                        break
+                    }
+                }
+            }
+        }
+        if (deferred.size == pending.size) break   // sin progreso: apuntan a un slot que no existe
+        pending = deferred
+    }
+}
+
 /** Devuelve null si cargó bien, o el mensaje de error. */
 suspend fun SynthState.loadPresetFromJSON(context: Context, json: String): String? {
     return try {
@@ -152,27 +199,31 @@ suspend fun SynthState.loadPresetFromJSON(context: Context, json: String): Strin
         syncUiFromRaw(raw)
         restoreUi(savedUi)
 
-        // Destinos de LFO rápidos
-        for (n in 1..8) {
-            val target = savedUi["lfo_${n}_target"]?.roundToInt() ?: continue
-            if (target <= 0) continue
-            engine.setParam("lfo_${n}_amount", f("lfo_${n}_amount", if (n == 1) 0.3f else 0f))
-            engine.setLfoTarget(n - 1, target)
+        val own = root.optJSONArray("engine_modulations")
+
+        // Destinos de LFO rápidos: solo se rearman los chips cuya ruta figura en las modulaciones guardadas (un chip que el
+        // usuario había apagado no debe volver a encenderse) e incluye el chip 0 (F1 CUT). El monto lo pisa el restore de abajo.
+        if (own != null) {
+            for (n in 1..8) {
+                val target = savedUi["lfo_${n}_target"]?.roundToInt() ?: continue
+                val base = lfoTargetDestinations.getOrNull(target) ?: continue
+                val dests = HashSet<String>().apply {
+                    add(base)
+                    Regex("filter_([12])_cutoff").matchEntire(base)?.let { add("filter_${it.groupValues[1]}_formant_x") }
+                }
+                val wasSaved = (0 until own.length()).any { i ->
+                    val m = own.optJSONObject(i)
+                    m != null && m.optString("source") == "lfo_$n" && m.optString("destination") in dests
+                }
+                if (!wasSaved) continue
+                engine.setParam("lfo_${n}_amount", f("lfo_${n}_amount", if (n == 1) 0.3f else 0f))
+                engine.setLfoTarget(n - 1, target)
+            }
         }
 
         // Modulaciones
-        val own = root.optJSONArray("engine_modulations")
         if (own != null) {
-            for (i in 0 until own.length()) {
-                val m = own.optJSONObject(i) ?: continue
-                val s = m.optString("source"); val d = m.optString("destination")
-                if (s.isBlank() || d.isBlank()) continue
-                engine.restoreModulation(
-                    s, d, m.optDouble("amount", 0.0).toFloat(),
-                    m.optBoolean("bipolar", false), m.optBoolean("stereo", false),
-                    m.optBoolean("bypass", false), m.optDouble("power", 0.0).toFloat()
-                )
-            }
+            restoreEngineModulations(own)
         } else {
             engine.loadPresetModulationsAndLfos(json)
         }

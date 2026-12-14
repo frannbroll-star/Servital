@@ -8,6 +8,7 @@ import androidx.compose.foundation.Canvas
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
+import androidx.compose.foundation.gestures.detectDragGestures
 import androidx.compose.foundation.gestures.detectHorizontalDragGestures
 import androidx.compose.foundation.gestures.detectTapGestures
 import androidx.compose.foundation.gestures.detectVerticalDragGestures
@@ -26,11 +27,16 @@ import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.layout.wrapContentSize
+import androidx.compose.foundation.lazy.LazyColumn
+import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.text.BasicText
+import androidx.compose.foundation.text.BasicTextField
+import androidx.compose.foundation.text.KeyboardActions
+import androidx.compose.foundation.text.KeyboardOptions
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.derivedStateOf
@@ -51,6 +57,8 @@ import androidx.compose.ui.composed
 import androidx.compose.ui.draw.alpha
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.draw.rotate
+import androidx.compose.ui.focus.FocusRequester
+import androidx.compose.ui.focus.focusRequester
 import androidx.compose.ui.geometry.CornerRadius
 import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.geometry.Size
@@ -59,13 +67,18 @@ import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.Path
 import androidx.compose.ui.graphics.PathEffect
 import androidx.compose.ui.graphics.StrokeCap
+import androidx.compose.ui.graphics.SolidColor
 import androidx.compose.ui.graphics.StrokeJoin
 import androidx.compose.ui.graphics.drawscope.DrawScope
 import androidx.compose.ui.graphics.drawscope.Stroke
 import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.LocalDensity
+import androidx.compose.ui.text.TextRange
 import androidx.compose.ui.text.TextStyle
+import androidx.compose.ui.text.input.ImeAction
+import androidx.compose.ui.text.input.KeyboardType
+import androidx.compose.ui.text.input.TextFieldValue
 import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextAlign
@@ -77,6 +90,7 @@ import androidx.compose.ui.unit.IntSize
 import androidx.compose.ui.unit.LayoutDirection
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
+import androidx.compose.ui.window.Dialog
 import androidx.compose.ui.window.Popup
 import androidx.compose.ui.window.PopupPositionProvider
 import androidx.compose.ui.window.PopupProperties
@@ -118,6 +132,7 @@ import kotlin.math.sin
  *        - osc_N_unison_detune    → 0 … 10  (knob × 10, como 10 × UniDet de mapping.py)
  *        - env_N_attack/decay/release → raw 0 … 2.37842 (tiempo = raw^4 s)
  *        - env_N_hold             → raw 0 … 1.41421
+ *        - env_N_delay            → raw 0 … 1.41421 (igual que hold)
  *        - env_N_*_power          → -20 … 20 (env_power de mapping.py)
  *        - lfo_N_frequency        → log2(Hz) = -7 … 9
  *        - osc_N_transpose / sample_transpose → semitonos enteros
@@ -196,7 +211,8 @@ private fun unisonDetuneRaw(ui: Float): Float = ui.coerceIn(0f, 1f) * 10f
 /** En OSC 3 el tipo 8 es FM <- OSC 2, así que usa la misma curva que el tipo 7. */
 private fun curveDistType(osc: Int, distType: Int): Int = if (osc == 3 && distType == 8) 7 else distType
 
-private val filterCutoffDestRegex = Regex("filter_[12]_cutoff")
+// Incluye el filtro FX: mismo rango 8…136 (EffectsTabFull: filter_fx_cutoff), así que el monto usa el mismo span de Serum.
+private val filterCutoffDestRegex = Regex("filter_(?:[12]|fx)_cutoff")
 private val filterFormantXDestRegex = Regex("filter_([12])_formant_x")
 internal val filterFormantYDestRegex = Regex("filter_[12]_formant_y")
 private val filterBlendTransposeDestRegex = Regex("filter_[12]_blend_transpose")
@@ -714,7 +730,7 @@ class SynthState(val engine: SynthEngine) {
             fun k(stage: String) = "env_${n}_$stage"
             fun timeUi(rawTime: Float): Float = (rawTime.coerceAtLeast(0f) / ENV_TIME_MAX).coerceIn(0f, 1f).pow(1f / 1.25f)
             fun curveUi(rawPower: Float, offset: Float): Float = (0.5f - (rawPower - offset) / 17.5f).coerceIn(0f, 1f)
-            for (stage in listOf("attack", "hold", "decay", "release")) {
+            for (stage in listOf("delay", "attack", "hold", "decay", "release")) {
                 rv(k(stage))?.let { put(k(stage), timeUi(it)) }
             }
             putLinear(k("sustain"))
@@ -951,6 +967,194 @@ private fun knobText(v: Float, lo: Float, hi: Float, unit: String): String {
 
 fun percentLabel(v: Float): String = "${(v * 100f).roundToInt()} %"
 
+// ───────────────────────── Valor real + edición exacta (doble tap) ─────────────────────────
+
+/**
+ * Rango real de un control: lo que se muestra debajo del knob y lo que se escribe en el diálogo de doble tap.
+ * [toReal] lleva el valor del knob (0…1) a la unidad real y [fromReal] hace el camino inverso; la conversión a la escala
+ * interna del motor sigue siendo la de cada onValueChange (setF(nombre, ui, valorMotor)), así que aquí solo se vuelve a knob.
+ */
+class KnobReal(
+    val lo: Float,
+    val hi: Float,
+    val unit: String = "",
+    val decimals: Int = 1,
+    val hint: String? = null,
+    val toReal: (Float) -> Float,
+    val fromReal: (Float) -> Float,
+    val fmt: ((Float) -> String)? = null,
+    /** Texto del diálogo de valor exacto → valor real (null = inválido). Sin parser se acepta solo un número. */
+    val parseInput: ((String) -> Float?)? = null,
+) {
+    fun clamp(real: Float): Float = real.coerceIn(min(lo, hi), max(lo, hi))
+
+    fun format(real: Float): String {
+        fmt?.let { return it(real) }
+        var r = real
+        if (abs(r) < 0.5f * 10f.pow(-decimals)) r = 0f
+        val body = String.format(Locale.US, if (lo < 0f) "%+.${decimals}f" else "%.${decimals}f", r)
+        return if (unit.isEmpty()) body else "$body $unit"
+    }
+
+    companion object {
+        fun linear(lo: Float, hi: Float, unit: String = "", decimals: Int = 1, hint: String? = null) = KnobReal(
+            lo, hi, unit, decimals, hint,
+            { lo + it.coerceIn(0f, 1f) * (hi - lo) },
+            { if (hi == lo) 0f else ((it - lo) / (hi - lo)).coerceIn(0f, 1f) },
+        )
+
+        fun percent() = linear(0f, 100f, "%", 0)
+    }
+}
+
+/** Mismo rango que muestra [knobText] cuando el knob no declara un [KnobReal]. */
+internal fun defaultKnobReal(lo: Float, hi: Float, unit: String): KnobReal {
+    if (lo == 0f && hi == 1f) return KnobReal.percent()
+    val span = abs(hi - lo)
+    return KnobReal.linear(lo, hi, unit, if (span >= 100f) 0 else if (span >= 10f) 1 else 2)
+}
+
+/** Una modulación activa sobre el control: [amountUi] en -1…1 y [apply] recibe el nuevo monto (-1…1). */
+class KnobModEdit(val label: String, val amountUi: Float, val apply: (Float) -> Unit)
+
+/** Hz con kHz a partir de 1000 (misma presentación que cutoffLabel). */
+internal fun knobHzText(hz: Float): String = when {
+    hz < 1f -> String.format(Locale.US, "%.3f Hz", hz)
+    hz < 10f -> String.format(Locale.US, "%.2f Hz", hz)
+    hz < 100f -> String.format(Locale.US, "%.1f Hz", hz)
+    hz < 999.5f -> "${hz.roundToInt()} Hz"
+    else -> String.format(Locale.US, "%.1f kHz", hz / 1000f)
+}
+
+/** Diálogo con un campo numérico: el valor se limita a [lo]…[hi] antes de aplicarlo. */
+@Composable
+fun ExactValueDialog(
+    title: String,
+    unit: String,
+    lo: Float,
+    hi: Float,
+    decimals: Int,
+    initial: Float,
+    hint: String? = null,
+    onApply: (Float) -> Unit,
+    onDismiss: () -> Unit,
+    parseInput: ((String) -> Float?)? = null,
+) {
+    val a = min(lo, hi)
+    val b = max(lo, hi)
+    val start = String.format(Locale.US, "%.${decimals}f", initial.coerceIn(a, b))
+    var field by remember { mutableStateOf(TextFieldValue(start, TextRange(0, start.length))) }
+    val focus = remember { FocusRequester() }
+    val typed = field.text.trim().replace(',', '.')
+    val parsed = (if (parseInput != null) parseInput(typed) else typed.toFloatOrNull())?.takeIf { it.isFinite() }
+    fun apply() {
+        if (parsed != null) {
+            onApply(parsed.coerceIn(a, b))
+            onDismiss()
+        }
+    }
+    LaunchedEffect(Unit) {
+        delay(80)
+        try { focus.requestFocus() } catch (_: Throwable) { }
+    }
+    Dialog(onDismissRequest = onDismiss) {
+        Column(
+            Modifier
+                .clip(RoundedCornerShape(6.dp))
+                .background(VC.body)
+                .border(1.dp, VC.panelEdge, RoundedCornerShape(6.dp))
+                .padding(14.dp),
+            verticalArrangement = Arrangement.spacedBy(8.dp),
+        ) {
+            Txt(title, 10f, VC.bodyText)
+            Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                BasicTextField(
+                    value = field,
+                    onValueChange = { field = it },
+                    singleLine = true,
+                    textStyle = TextStyle(color = VC.bodyText, fontSize = 16.sp, fontFamily = FontFamily.Monospace),
+                    cursorBrush = SolidColor(VC.accent),
+                    keyboardOptions = KeyboardOptions(keyboardType = if (parseInput != null) KeyboardType.Text else KeyboardType.Decimal, imeAction = ImeAction.Done),
+                    keyboardActions = KeyboardActions(onDone = { apply() }),
+                    modifier = Modifier
+                        .weight(1f)
+                        .focusRequester(focus)
+                        .clip(RoundedCornerShape(3.dp))
+                        .background(VC.widgetBg)
+                        .padding(horizontal = 8.dp, vertical = 8.dp),
+                )
+                if (unit.isNotEmpty()) Txt(unit, 11f, VC.labelText)
+            }
+            val rangeText = String.format(Locale.US, "%.${decimals}f … %.${decimals}f", a, b) + if (unit.isEmpty()) "" else " $unit"
+            Txt("RANGO  $rangeText", 8f, VC.labelText, FontWeight.Normal, maxLines = 2)
+            if (hint != null) Txt(hint, 7.5f, VC.labelText, FontWeight.Normal, maxLines = 4)
+            Row(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                Chip("CANCELAR", false, VC.accent, Modifier.weight(1f), size = 9f, padV = 7.dp) { onDismiss() }
+                Chip("APLICAR", parsed != null, VC.accent, Modifier.weight(1f), size = 9f, padV = 7.dp, selectedText = Color.Black) { apply() }
+            }
+        }
+    }
+}
+
+/**
+ * Doble tap sobre un control. Sin modulaciones abre directo el campo del valor base ([real], min…max).
+ * Con modulaciones muestra primero el selector: CONTROL BASE o el ring de cada modulación (monto -100…+100 %).
+ */
+@Composable
+fun KnobExactEdit(
+    title: String,
+    real: KnobReal,
+    norm: Float,
+    mods: List<KnobModEdit>,
+    onBase: (Float) -> Unit,
+    onDismiss: () -> Unit,
+) {
+    var stage by remember { mutableIntStateOf(if (mods.isEmpty()) -1 else -2) }   // -2 selector · -1 base · ≥0 índice de ring
+    when {
+        stage == -2 -> Dialog(onDismissRequest = onDismiss) {
+            Column(
+                Modifier
+                    .clip(RoundedCornerShape(6.dp))
+                    .background(VC.body)
+                    .border(1.dp, VC.panelEdge, RoundedCornerShape(6.dp))
+                    .padding(14.dp),
+                verticalArrangement = Arrangement.spacedBy(6.dp),
+            ) {
+                Txt("EDITAR · $title", 10f, VC.bodyText)
+                Txt(
+                    "CONTROL BASE   ${real.format(real.toReal(norm))}", 9f, VC.bodyText, mono = true,
+                    modifier = Modifier.fillMaxWidth().clip(RoundedCornerShape(3.dp)).background(VC.widgetBg)
+                        .tap { stage = -1 }.padding(horizontal = 10.dp, vertical = 9.dp),
+                )
+                mods.forEachIndexed { i, m ->
+                    Txt(
+                        "RING  ${m.label}   ${String.format(Locale.US, "%+d %%", (m.amountUi * 100f).roundToInt())}", 9f, VC.modRing, mono = true,
+                        modifier = Modifier.fillMaxWidth().clip(RoundedCornerShape(3.dp)).background(VC.widgetBg)
+                            .tap { stage = i }.padding(horizontal = 10.dp, vertical = 9.dp),
+                    )
+                }
+                Chip("CANCELAR", false, VC.accent, Modifier.fillMaxWidth(), size = 9f, padV = 7.dp) { onDismiss() }
+            }
+        }
+        stage == -1 -> ExactValueDialog(
+            title = title, unit = real.unit, lo = real.lo, hi = real.hi, decimals = real.decimals,
+            initial = real.toReal(norm), hint = real.hint,
+            onApply = { onBase(real.fromReal(real.clamp(it))) },
+            onDismiss = onDismiss,
+            parseInput = real.parseInput,
+        )
+        else -> {
+            val m = mods.getOrNull(stage)
+            if (m == null) onDismiss() else ExactValueDialog(
+                title = "$title · ${m.label}", unit = "%", lo = -100f, hi = 100f, decimals = 0,
+                initial = m.amountUi * 100f, hint = "Monto de modulación (ring).",
+                onApply = { m.apply((it / 100f).coerceIn(-1f, 1f)) },
+                onDismiss = onDismiss,
+            )
+        }
+    }
+}
+
 @Composable
 fun VitalKnob(
     label: String,
@@ -966,6 +1170,7 @@ fun VitalKnob(
     unit: String = "",
     showsValue: Boolean = false,
     compactValue: Boolean = false,
+    real: KnobReal? = null,
 ) {
     val synth = LocalSynth.current
     val density = LocalDensity.current.density
@@ -973,7 +1178,8 @@ fun VitalKnob(
     val latestChange by rememberUpdatedState(onValueChange)
     val latestDest by rememberUpdatedState(modDestination)
     val armed = synth.armedSource != null && modDestination != null
-    val text = valueText ?: knobText(value, minValue, maxValue, unit)
+    val spec = real ?: defaultKnobReal(minValue, maxValue, unit)
+    val text = valueText ?: (if (real != null) real.format(real.toReal(value)) else knobText(value, minValue, maxValue, unit))
     val v = value.coerceIn(0f, 1f)
 
     // Anillo de modulación: conexiones hacia este destino (solo recompone si cambian las suyas).
@@ -986,6 +1192,7 @@ fun VitalKnob(
         ?: conns.firstOrNull()
     val latestActive by rememberUpdatedState(active)
     var showAmount by remember { mutableStateOf(false) }
+    var editOpen by remember { mutableStateOf(false) }
 
     Column(
         modifier,
@@ -1015,7 +1222,7 @@ fun VitalKnob(
                                     synth.setModAmount(a.source, d, amount)
                                 }
                             }
-                        })
+                        }, onDoubleTap = { editOpen = true })
                     }
                     .pointerInput(Unit) {
                         var acc = 0f
@@ -1108,6 +1315,23 @@ fun VitalKnob(
                 }
             }
 
+            if (editOpen) {
+                KnobExactEdit(
+                    title = label.ifEmpty { modDestination?.replace('_', ' ')?.uppercase() ?: "VALOR" },
+                    real = spec,
+                    norm = value,
+                    mods = if (modDestination == null) emptyList() else conns.map { c ->
+                        KnobModEdit("${modShortName(c.source)} ${modLongName(c.source)}", c.amount) { amt ->
+                            synth.beginModEdit()
+                            selectedSource = c.source
+                            synth.setModAmount(c.source, modDestination, amt)
+                            synth.endModEdit()
+                        }
+                    },
+                    onBase = { latestChange(it) },
+                    onDismiss = { editOpen = false },
+                )
+            }
             if (active != null) {
                 KnobModBadge(
                     text = modShortName(active.source) + if (conns.size > 1) "+${conns.size - 1}" else "",
@@ -1126,14 +1350,18 @@ fun VitalKnob(
                 }
             }
         }
+        // Doble tap sobre la etiqueta o el valor = mismo editor exacto que el doble tap sobre el knob.
+        val labelTap = Modifier.pointerInput(Unit) { detectTapGestures(onDoubleTap = { editOpen = true }) }
         if (showsValue && compactValue && label.isNotEmpty()) {
-            Row(horizontalArrangement = Arrangement.spacedBy(3.dp), verticalAlignment = Alignment.CenterVertically) {
+            Row(labelTap, horizontalArrangement = Arrangement.spacedBy(3.dp), verticalAlignment = Alignment.CenterVertically) {
                 KnobLabel(label)
                 KnobValue(text)
             }
-        } else {
-            if (label.isNotEmpty()) KnobLabel(label)
-            if (showsValue) KnobValue(text)
+        } else if (label.isNotEmpty() || showsValue) {
+            Column(labelTap, horizontalAlignment = Alignment.CenterHorizontally, verticalArrangement = Arrangement.spacedBy(4.dp)) {
+                if (label.isNotEmpty()) KnobLabel(label)
+                if (showsValue) KnobValue(text)
+            }
         }
     }
 }
@@ -1999,7 +2227,7 @@ fun OscillatorSection(n: Int) {
                     VitalKnob(
                         "PAN", s.f(k("pan"), 0.5f), { s.setF(k("pan"), it, it * 2f - 1f) },
                         size = 28.dp, modDestination = k("pan"),
-                        minValue = -100f, maxValue = 100f, showsValue = true, compactValue = true,
+                        minValue = -100f, maxValue = 100f, unit = "%", showsValue = true, compactValue = true,
                     )
                 }
                 Spacer(Modifier.weight(1f))
@@ -2027,6 +2255,7 @@ fun OscillatorSection(n: Int) {
                     KnobLabel("TRANS")
                     val density = LocalDensity.current.density
                     val semisNow by rememberUpdatedState(semis)
+                    var transEdit by remember { mutableStateOf(false) }
                     Column(
                         Modifier
                             .width(90.dp)
@@ -2044,9 +2273,16 @@ fun OscillatorSection(n: Int) {
                                         setSemis(start + (-acc / (8f * density)).roundToInt())
                                     },
                                 )
-                            },
+                            }
+                            .pointerInput(Unit) { detectTapGestures(onDoubleTap = { transEdit = true }) },
                         horizontalAlignment = Alignment.CenterHorizontally,
                     ) {
+                        if (transEdit) {
+                            ExactValueDialog(
+                                title = "OSC $n · TRANS", unit = "st", lo = -48f, hi = 48f, decimals = 0, initial = semis.toFloat(),
+                                onApply = { setSemis(it.roundToInt()) }, onDismiss = { transEdit = false },
+                            )
+                        }
                         val c = if (isOn) VC.accent else VC.labelText
                         Txt(semiText, 12f, c, mono = true)
                         Txt(octText, 8f, c, FontWeight.SemiBold, mono = true)
@@ -2062,6 +2298,7 @@ fun OscillatorSection(n: Int) {
                 VitalKnob(
                     "TUNE", s.f(k("tune"), 0.5f), { s.setF(k("tune"), it, it * 2f - 1f) },
                     size = 28.dp, modDestination = k("tune"),
+                    showsValue = true, real = KnobReal.linear(-100f, 100f, "ct", 0),
                 )
             }
             VDivider()
@@ -2119,6 +2356,8 @@ fun OscillatorSection(n: Int) {
                     VitalKnob(
                         "WT POS", s.f(k("wave_frame"), 0f), { s.setF(k("wave_frame"), it, waveFrameRaw(it)) },
                         size = 26.dp, color = VC.modTeal, modDestination = k("wave_frame"),
+                        showsValue = true,
+                        real = KnobReal(0f, 255f, "fr", 0, null, { waveFrameRaw(it) }, { (it / 256f).coerceIn(0f, 1f) }),
                     )
                 }
             }
@@ -2177,7 +2416,7 @@ fun OscillatorSection(n: Int) {
             Column(Modifier.width(78.dp).fillMaxHeight(), horizontalAlignment = Alignment.CenterHorizontally) {
                 ColHeader("PHASE")
                 Spacer(Modifier.height(14.dp))
-                VitalKnob("PHASE", s.f(k("phase"), 0.5f), { s.setF(k("phase"), it) }, size = 48.dp, modDestination = k("phase"))
+                VitalKnob("PHASE", s.f(k("phase"), 0.5f), { s.setF(k("phase"), it) }, size = 48.dp, modDestination = k("phase"), showsValue = true, real = KnobReal.linear(0f, 360f, "°", 0))
                 Spacer(Modifier.weight(1f))
                 if (n == 3) {
                     val direct = s.i("osc_3_destination", 0) == 4
@@ -2209,6 +2448,7 @@ fun OscillatorSection(n: Int) {
                 VitalKnob(
                     "AMT", s.f(k("spectral_morph_amount"), 0.5f), { s.setF(k("spectral_morph_amount"), it) },
                     size = 28.dp, color = VC.modTeal, modDestination = k("spectral_morph_amount"),
+                    showsValue = true,
                 )
             }
             VDivider()
@@ -2298,6 +2538,7 @@ fun SampleSection() {
     val trans = s.f("sample_transpose", 0f).roundToInt()
     val density = LocalDensity.current.density
     val transNow by rememberUpdatedState(trans)
+    var transEdit by remember { mutableStateOf(false) }
     val scope = rememberCoroutineScope()
 
     /** type: 0 WHITE · 1 PINK · 2 BROWN → VitalNativeExt.loadNoise(type) devuelve el display (256 pts). */
@@ -2341,7 +2582,7 @@ fun SampleSection() {
                 VitalKnob(
                     "PAN", s.f("sample_pan", 0.5f), { s.setF("sample_pan", it, it * 2f - 1f) },
                     size = 36.dp, modDestination = "sample_pan",
-                    minValue = -100f, maxValue = 100f, showsValue = true,
+                    minValue = -100f, maxValue = 100f, unit = "%", showsValue = true,
                 )
                 Txt(
                     "LOOP", 9f, if (loop) Color(0xFFEBEBEB) else VC.labelText,
@@ -2381,8 +2622,15 @@ fun SampleSection() {
                                 s.setF("sample_transpose", v.toFloat())
                             },
                         )
-                    },
+                    }.pointerInput(Unit) { detectTapGestures(onDoubleTap = { transEdit = true }) },
                 ) {
+                    if (transEdit) {
+                        ExactValueDialog(
+                            title = "SMP · TRANS", unit = "st", lo = -48f, hi = 48f, decimals = 0, initial = trans.toFloat(),
+                            onApply = { s.setF("sample_transpose", it.roundToInt().coerceIn(-48, 48).toFloat()) },
+                            onDismiss = { transEdit = false },
+                        )
+                    }
                     KnobLabel("TRANS")
                     Txt(
                         "$trans", 11f, VC.bodyText, mono = true,
@@ -2462,6 +2710,14 @@ private fun cutoffNote(knob: Float): Float {
 
 private fun engineCutoff(knob: Float, slope: FilterSlope): Float =
     (cutoffNote(knob) + slope.cutoffOffset).coerceIn(CUTOFF_MIN_NOTE, CUTOFF_MAX_NOTE)
+
+/** Cutoff real (Hz): 8 Hz…22.05 kHz logarítmico como [cutoffNote]; el diálogo acepta 20 Hz…20 kHz. */
+private val cutoffReal = KnobReal(
+    20f, 20000f, "Hz", 0, null,
+    { (8.0 * (22050.0 / 8.0).pow(it.coerceIn(0f, 1f).toDouble())).toFloat() },
+    { (kotlin.math.ln(it.coerceAtLeast(8f) / 8.0) / kotlin.math.ln(22050.0 / 8.0)).toFloat().coerceIn(0f, 1f) },
+    ::knobHzText,
+)
 
 private fun cutoffLabel(knob: Float): String {
     val n = knob.coerceIn(0f, 1f).toDouble()
@@ -2571,12 +2827,12 @@ fun FilterSection(n: Int, modifier: Modifier = Modifier) {
                     }
                     if (model == 5) {
                         val ft = s.f(k("formant_transpose"), 0.5f)
-                        FilterKnob("SHIFT", ft, String.format(Locale.US, "%+.0f st", ft * 24f - 12f), null) {
+                        FilterKnob("SHIFT", ft, String.format(Locale.US, "%+.0f st", ft * 24f - 12f), null, real = KnobReal.linear(-12f, 12f, "st", 1)) {
                             s.setF(k("formant_transpose"), it, it * 24f - 12f)
                         }
                     } else if (model == 6) {
                         val bt = s.f(k("blend_transpose"), 0.5f)
-                        FilterKnob("FB CUT", bt, String.format(Locale.US, "+%.0f st", bt * 84f), null) {
+                        FilterKnob("FB CUT", bt, String.format(Locale.US, "+%.0f st", bt * 84f), null, real = KnobReal.linear(0f, 84f, "st", 1)) {
                             s.setF(k("blend_transpose"), it, it * 84f)
                         }
                     }
@@ -2593,15 +2849,16 @@ fun FilterSection(n: Int, modifier: Modifier = Modifier) {
                     FilterKnob(
                         "CUTOFF", cutoff, cutoffLabel(cutoff),
                         filterCutoffModDestination(n, model),
+                        real = cutoffReal,
                     ) {
                         s.setF(k("cutoff"), it, engineCutoff(it, slope))
                         s.syncFormantPosition(n)
                     }
                     FilterKnob("RES", res, percentLabel(res), k("resonance")) { s.setF(k("resonance"), it, s.filterResonanceRaw(n, it)) }
-                    FilterKnob("DRIVE", drive, percentLabel(drive), k("drive")) { s.setF(k("drive"), it, it * 20f) }
+                    FilterKnob("DRIVE", drive, String.format(Locale.US, "%.1f dB", drive * 20f), k("drive"), real = KnobReal.linear(0f, 20f, "dB", 1)) { s.setF(k("drive"), it, it * 20f) }
                     FilterKnob("BLEND", blend, percentLabel(blend), k("blend")) { s.setF(k("blend"), it, filterBlendRaw(it)) }
                     FilterKnob("MIX", mix, percentLabel(mix), k("mix")) { s.setF(k("mix"), it) }
-                    FilterKnob("KEYTRK", keytrack, percentLabel(keytrack * 2f - 1f), k("keytrack")) {
+                    FilterKnob("KEYTRK", keytrack, percentLabel(keytrack * 2f - 1f), k("keytrack"), real = KnobReal.linear(-100f, 100f, "%", 0)) {
                         s.setF(k("keytrack"), it, it * 2f - 1f)
                     }
                 }
@@ -2654,13 +2911,13 @@ fun FilterSection(n: Int, modifier: Modifier = Modifier) {
 }
 
 @Composable
-private fun FilterKnob(label: String, value: Float, readout: String, dest: String?, onChange: (Float) -> Unit) {
+private fun FilterKnob(label: String, value: Float, readout: String, dest: String?, real: KnobReal? = null, onChange: (Float) -> Unit) {
     Column(
         Modifier.width(44.dp),
         horizontalAlignment = Alignment.CenterHorizontally,
         verticalArrangement = Arrangement.spacedBy(2.dp),
     ) {
-        VitalKnob(label, value, onChange, size = 32.dp, color = VC.gold, modDestination = dest, valueText = readout)
+        VitalKnob(label, value, onChange, size = 32.dp, color = VC.gold, modDestination = dest, valueText = readout, real = real)
         Txt(readout, 8f, VC.bodyText, mono = true)
     }
 }
@@ -2671,14 +2928,25 @@ private fun FilterKnob(label: String, value: Float, readout: String, dest: Strin
 fun WheelControl(
     label: String, value: Float, onChange: (Float) -> Unit,
     springReturn: Boolean, color: Color, modifier: Modifier = Modifier,
+    valueText: String? = null, real: KnobReal? = null,
 ) {
     val density = LocalDensity.current.density
     val scope = rememberCoroutineScope()
     val latestValue by rememberUpdatedState(value)
     val latestChange by rememberUpdatedState(onChange)
+    var editOpen by remember { mutableStateOf(false) }
+    val wheelTap = Modifier.pointerInput(Unit) { detectTapGestures(onDoubleTap = { editOpen = true }) }
 
     Column(modifier, horizontalAlignment = Alignment.CenterHorizontally, verticalArrangement = Arrangement.spacedBy(3.dp)) {
-        Txt(label, 7f, VC.labelText, letterSpacing = 0.5f)
+        if (editOpen && real != null) {
+            ExactValueDialog(
+                title = label, unit = real.unit, lo = real.lo, hi = real.hi, decimals = real.decimals,
+                initial = real.toReal(value), hint = real.hint,
+                onApply = { latestChange(real.fromReal(real.clamp(it))) },
+                onDismiss = { editOpen = false },
+            )
+        }
+        Txt(label, 7f, VC.labelText, letterSpacing = 0.5f, modifier = wheelTap)
         Canvas(
             Modifier
                 .width(48.dp)
@@ -2686,6 +2954,7 @@ fun WheelControl(
                 .clip(RoundedCornerShape(6.dp))
                 .background(Color(0xFF0F0F0F))
                 .border(1.dp, Color.White.copy(alpha = 0.12f), RoundedCornerShape(6.dp))
+                .then(wheelTap)
                 .pointerInput(Unit) {
                     var acc = 0f
                     detectVerticalDragGestures(
@@ -2736,6 +3005,28 @@ fun WheelControl(
             val ty = inset + (1f - v) * travel
             drawRoundRect(color.copy(alpha = 0.9f), Offset(inset, ty), androidx.compose.ui.geometry.Size(bodyW, thumbH), CornerRadius(thumbH / 2f))
         }
+        if (valueText != null) Txt(valueText, 7f, VC.accent, mono = true, modifier = wheelTap)
+    }
+}
+
+/** Acceso rápido: etiqueta + LINK compacto; igual que MACRO n (arma la fuente y se toca el anillo de un knob). */
+@Composable
+private fun QuickLinkRow(label: String, source: String) {
+    val s = LocalSynth.current
+    Row(
+        Modifier.fillMaxWidth(),
+        verticalAlignment = Alignment.CenterVertically,
+        horizontalArrangement = Arrangement.SpaceBetween,
+    ) {
+        Txt(
+            label, 7f, VC.bodyText,
+            modifier = Modifier
+                .clip(RoundedCornerShape(2.dp))
+                .background(VC.bodyHeading)
+                .tap { s.arm(source) }
+                .padding(horizontal = 5.dp, vertical = 2.dp),
+        )
+        LinkButton(source, compact = true)
     }
 }
 
@@ -2769,7 +3060,7 @@ fun MacrosColumn() {
             val key = "macro_control_${i + 1}"
             Column(horizontalAlignment = Alignment.CenterHorizontally, verticalArrangement = Arrangement.spacedBy(2.dp)) {
                 Box {
-                    VitalKnob("", s.f(key, 0f), { s.setF(key, it) }, size = 34.dp, color = VC.modTeal)
+                    VitalKnob("", s.f(key, 0f), { s.setF(key, it) }, size = 34.dp, color = VC.modTeal, showsValue = true)
                     Box(Modifier.align(Alignment.TopEnd).padding(start = 22.dp)) { LinkButton(key, compact = true) }
                 }
                 Txt(
@@ -2784,11 +3075,35 @@ fun MacrosColumn() {
         }
         Spacer(Modifier.height(16.dp))
 
+        Txt("MOD SRC", 7f, VC.labelText, letterSpacing = 0.6f)
+        Spacer(Modifier.height(4.dp))
+        QuickLinkRow("VEL", "velocity")
+        Spacer(Modifier.height(4.dp))
+        QuickLinkRow("NOTE", "note")
+        Spacer(Modifier.height(4.dp))
+        QuickLinkRow("MOD", "mod_wheel")
+        Spacer(Modifier.height(4.dp))
+        QuickLinkRow("AT", "aftertouch")
+        Spacer(Modifier.height(16.dp))
+
         var pitch by remember { mutableFloatStateOf(0.5f) }
         var mod by remember { mutableFloatStateOf(0f) }
-        WheelControl("PITCH", pitch, { pitch = it; s.engine.pitchBend(it) }, true, VC.gold, Modifier.height(90.dp))
+        // Rango real del bend: el que tenga pitch_bend_range en el motor (Advanced · BEND), 2 st por defecto.
+        val bendRange = (wrapperOf(s.engine)?.getParameter("pitch_bend_range") ?: 2f).takeIf { it > 0f } ?: 2f
+        val pitchReal = KnobReal(
+            -bendRange, bendRange, "st", 2, null,
+            { (it.coerceIn(0f, 1f) * 2f - 1f) * bendRange },
+            { ((it / bendRange + 1f) / 2f).coerceIn(0f, 1f) },
+        )
+        WheelControl(
+            "PITCH", pitch, { pitch = it; s.engine.pitchBend(it) }, true, VC.gold, Modifier.height(90.dp),
+            valueText = pitchReal.format(pitchReal.toReal(pitch)), real = pitchReal,
+        )
         Spacer(Modifier.height(4.dp))
-        WheelControl("MOD", mod, { mod = it; s.engine.modWheel(it) }, false, VC.modTeal, Modifier.height(90.dp))
+        WheelControl(
+            "MOD", mod, { mod = it; s.engine.modWheel(it) }, false, VC.modTeal, Modifier.height(90.dp),
+            valueText = KnobReal.percent().let { it.format(it.toReal(mod)) }, real = KnobReal.percent(),
+        )
         Spacer(Modifier.height(8.dp))
     }
 }
@@ -2813,6 +3128,59 @@ private fun envTimeText(knob: Float, maxRaw: Float): String {
     return if (sec < 10.0) String.format(Locale.US, "%.2f s", sec) else String.format(Locale.US, "%.1f s", sec)
 }
 
+/** "500" / "500ms" / "1.5s" → valor en la unidad del control; [msScale] y [sScale] convierten desde ms y s. */
+private fun parseTime(text: String, msScale: Float, sScale: Float, defaultScale: Float): Float? {
+    val t = text.trim().lowercase(Locale.US)
+    val (number, scale) = when {
+        t.endsWith("ms") -> t.dropLast(2) to msScale
+        t.endsWith("s") -> t.dropLast(1) to sScale
+        else -> t to defaultScale
+    }
+    return number.trim().toFloatOrNull()?.let { it * scale }
+}
+
+/** Tiempos de ENV en ms: raw = min(máx, 2.37842 × knob^1.25) y tiempo = raw^4 s (ver envTimeText). */
+private fun envTimeReal(maxRaw: Float) = KnobReal(
+    0f, maxRaw.toDouble().pow(4.0).toFloat() * 1000f, "ms", 0, null,
+    { (min(maxRaw, ENV_TIME_MAX * it.coerceIn(0f, 1f).pow(1.25f)).toDouble().pow(4.0) * 1000.0).toFloat() },
+    { ms ->
+        val raw = (ms.coerceAtLeast(0f) / 1000f).toDouble().pow(0.25).toFloat().coerceAtMost(maxRaw)
+        (raw / ENV_TIME_MAX).pow(0.8f).coerceIn(0f, 1f)
+    },
+    parseInput = { parseTime(it, msScale = 1f, sScale = 1000f, defaultScale = 1f) },
+)
+
+/** Curvas de ENV: potencia cruda de Vital = envPowerRaw(knob, offset); -8.75 + offset … 8.75 + offset. */
+private fun envCurveReal(offset: Float) = KnobReal(
+    -8.75f + offset, 8.75f + offset, "", 1, null,
+    { envPowerRaw(it.coerceIn(0f, 1f), offset) },
+    { (0.5f - (it - offset) / 17.5f).coerceIn(0f, 1f) },
+)
+
+/** RATE del LFO / RND en Hz: log2(Hz) = knob × 16 − 7 (0.0078 … 512 Hz). */
+private val lfoHzReal = KnobReal(
+    2f.pow(-7f), 512f, "Hz", 3, null,
+    { 2.0.pow(it.coerceIn(0f, 1f).toDouble() * 16.0 - 7.0).toFloat() },
+    { ((kotlin.math.ln(it.coerceAtLeast(2f.pow(-7f)).toDouble()) / kotlin.math.ln(2.0) + 7.0) / 16.0).toFloat().coerceIn(0f, 1f) },
+    ::knobHzText,
+)
+
+/** RATE del LFO sincronizado: el knob recorre las divisiones 1…[tempoMax] de [tempoNames]. */
+private fun lfoTempoReal(tempoMax: Int) = KnobReal(
+    1f, tempoMax.toFloat(), "", 0,
+    "Divisiones: " + (1 until tempoNames.size).joinToString(" · ") { "$it = ${tempoNames[it]}" },
+    { 1f + (it.coerceIn(0f, 1f) * (tempoMax - 1)).roundToInt() },
+    { ((it.roundToInt() - 1) / (tempoMax - 1).toFloat()).coerceIn(0f, 1f) },
+)
+
+/** RISE / DELAY del LFO: segundos = knob × 4. */
+private val lfoSecondsReal = KnobReal(
+    0f, 4f, "s", 2, null,
+    { it.coerceIn(0f, 1f) * 4f },
+    { (it / 4f).coerceIn(0f, 1f) },
+    parseInput = { parseTime(it, msScale = 0.001f, sScale = 1f, defaultScale = 1f) },
+)
+
 private fun lfoHzText(knob: Float): String {
     val hz = 2.0.pow(knob.toDouble() * 16.0 - 7.0)
     return when {
@@ -2832,12 +3200,70 @@ fun ModulationSidePanel() {
     }
 }
 
+// ───────────────────────── ENV / LFO estilo Serum ─────────────────────────
+// Lo que muestra cada control es lo que hace el motor: tiempos = raw^4 s (ENV_TIME_MAX / ENV_HOLD_MAX de Vital),
+// curvas = potencia cruda de Vital (-17.5 × (knob − 0.5), + offsets de ENV 1 ya calibrados), RISE/DELAY del LFO =
+// segundos de lfo_N_fade_time / lfo_N_delay_time (mapping.py: 4 s a fondo). No son valores medidos de un video.
+
+private fun envPowerRaw(ui: Float, offset: Float): Float = -17.5f * (ui - 0.5f) + offset
+
+private fun secondsText(sec: Float): String = when {
+    sec < 0.0005f -> "0 ms"
+    sec < 1f -> "${(sec * 1000f).roundToInt()} ms"
+    sec < 10f -> String.format(Locale.US, "%.2f s", sec)
+    else -> String.format(Locale.US, "%.1f s", sec)
+}
+
+/** Envolvente con DELAY y las tres curvas (attack / decay / release) tal como las calcula Vital (powerScale). */
+@Composable
+private fun SerumEnvelopeView(
+    dly: Float, attack: Float, hold: Float, decay: Float, sustain: Float, release: Float,
+    attackPower: Float, decayPower: Float, releasePower: Float,
+    color: Color, modifier: Modifier = Modifier,
+) {
+    Canvas(modifier.widget()) {
+        val w = this.size.width
+        val h = this.size.height
+        val pad = h * 0.1f
+        val sustainHold = 0.18f
+        val total = dly + attack + hold + decay + release + sustainHold + 0.001f
+        val xD = dly / total * w
+        val xA = xD + attack / total * w
+        val xH = xA + hold / total * w
+        val xDec = xH + decay / total * w
+        val xS = xDec + sustainHold / total * w
+        val xR = min(w, xS + release / total * w)
+        val yT = pad
+        val yB = h - pad
+        val yS = yT + (yB - yT) * (1f - sustain)
+        val steps = 20
+        val pts = ArrayList<Offset>()
+        pts.add(Offset(0f, yB)); pts.add(Offset(xD, yB))
+        for (i in 1..steps) {
+            val t = i / steps.toFloat()
+            pts.add(Offset(xD + (xA - xD) * t, yB + (yT - yB) * serumPowerScale(t, attackPower)))
+        }
+        pts.add(Offset(xH, yT))
+        for (i in 1..steps) {
+            val t = i / steps.toFloat()
+            pts.add(Offset(xH + (xDec - xH) * t, yT + (yS - yT) * serumPowerScale(t, decayPower)))
+        }
+        pts.add(Offset(xS, yS))
+        for (i in 1..steps) {
+            val t = i / steps.toFloat()
+            pts.add(Offset(xS + (xR - xS) * t, yS + (yB - yS) * serumPowerScale(t, releasePower)))
+        }
+        drawCurve(pts, color, 0.12f, yB, mainW = 2f, glowAlpha = 0.25f, mainAlpha = 0.95f)
+    }
+}
+
 @Composable
 private fun EnvPanel() {
     val s = LocalSynth.current
     var tab by remember { mutableIntStateOf(0) }
     val n = tab + 1
     fun k(stage: String) = "env_${n}_$stage"
+    val dly = s.f(k("delay"), 0f)
     val attack = s.f(k("attack"), 0.1733f)   // 5 ms, igual que jni_bridge.cpp
     val hold = s.f(k("hold"), 0f)
     val decay = s.f(k("decay"), 0.42f)
@@ -2846,6 +3272,11 @@ private fun EnvPanel() {
     val attackCurve = s.f(k("attack_power"), 0.5f)
     val decayCurve = s.f(k("decay_power"), 0.5f)
     val releaseCurve = s.f(k("release_power"), 0.5f)
+    val atkOff = if (n == 1) 3f else 0f
+    val decRelOff = if (n == 1) 2f else 0f
+    val atkPow = envPowerRaw(attackCurve, atkOff)
+    val decPow = envPowerRaw(decayCurve, decRelOff)
+    val relPow = envPowerRaw(releaseCurve, decRelOff)
 
     Panel(Modifier.fillMaxWidth()) {
         Column(Modifier.fillMaxWidth()) {
@@ -2862,35 +3293,42 @@ private fun EnvPanel() {
                 LinkButton("env_$n")
             }
             Column(Modifier.padding(10.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
-                EnvelopeShapeView(
-                    attack, hold, decay, sustain, release,
-                    -17.5f * (decayCurve - 0.5f) + if (n == 1) 2f else 0f, VC.modTeal,
+                SerumEnvelopeView(
+                    dly, attack, hold, decay, sustain, release, atkPow, decPow, relPow, VC.modTeal,
                     Modifier.fillMaxWidth().height(78.dp),
                 )
                 Row(Modifier.fillMaxWidth().padding(horizontal = 4.dp), horizontalArrangement = Arrangement.SpaceBetween) {
                     VitalKnob(
+                        "DLY", dly, {
+                            val raw = min(ENV_HOLD_MAX, ENV_TIME_MAX * it.coerceIn(0f, 1f).pow(1.25f))
+                            s.setF(k("delay"), it, raw)
+                        },
+                        size = 34.dp, color = VC.modTeal, modDestination = k("delay"),
+                        valueText = envTimeText(dly, ENV_HOLD_MAX), showsValue = true, real = envTimeReal(ENV_HOLD_MAX),
+                    )
+                    VitalKnob(
                         "ATK", attack, {
-                            val raw = kotlin.math.min(ENV_TIME_MAX, ENV_TIME_MAX * it.coerceIn(0f, 1f).pow(1.25f))
+                            val raw = min(ENV_TIME_MAX, ENV_TIME_MAX * it.coerceIn(0f, 1f).pow(1.25f))
                             s.setF(k("attack"), it, raw)
                         },
                         size = 34.dp, color = VC.modTeal, modDestination = k("attack"),
-                        valueText = envTimeText(attack, ENV_TIME_MAX), showsValue = true,
+                        valueText = envTimeText(attack, ENV_TIME_MAX), showsValue = true, real = envTimeReal(ENV_TIME_MAX),
                     )
                     VitalKnob(
                         "HLD", hold, {
-                            val raw = kotlin.math.min(ENV_HOLD_MAX, ENV_TIME_MAX * it.coerceIn(0f, 1f).pow(1.25f))
+                            val raw = min(ENV_HOLD_MAX, ENV_TIME_MAX * it.coerceIn(0f, 1f).pow(1.25f))
                             s.setF(k("hold"), it, raw)
                         },
                         size = 34.dp, color = VC.modTeal, modDestination = k("hold"),
-                        valueText = envTimeText(hold, ENV_HOLD_MAX), showsValue = true,
+                        valueText = envTimeText(hold, ENV_HOLD_MAX), showsValue = true, real = envTimeReal(ENV_HOLD_MAX),
                     )
                     VitalKnob(
                         "DEC", decay, {
-                            val raw = kotlin.math.min(ENV_TIME_MAX, ENV_TIME_MAX * it.coerceIn(0f, 1f).pow(1.25f))
+                            val raw = min(ENV_TIME_MAX, ENV_TIME_MAX * it.coerceIn(0f, 1f).pow(1.25f))
                             s.setF(k("decay"), it, raw)
                         },
                         size = 34.dp, color = VC.modTeal, modDestination = k("decay"),
-                        valueText = envTimeText(decay, ENV_TIME_MAX), showsValue = true,
+                        valueText = envTimeText(decay, ENV_TIME_MAX), showsValue = true, real = envTimeReal(ENV_TIME_MAX),
                     )
                     VitalKnob(
                         "SUS", sustain, { s.setF(k("sustain"), it) },
@@ -2898,44 +3336,28 @@ private fun EnvPanel() {
                     )
                     VitalKnob(
                         "REL", release, {
-                            val raw = kotlin.math.min(ENV_TIME_MAX, ENV_TIME_MAX * it.coerceIn(0f, 1f).pow(1.25f))
+                            val raw = min(ENV_TIME_MAX, ENV_TIME_MAX * it.coerceIn(0f, 1f).pow(1.25f))
                             s.setF(k("release"), it, raw)
                         },
                         size = 34.dp, color = VC.modTeal, modDestination = k("release"),
-                        valueText = envTimeText(release, ENV_TIME_MAX), showsValue = true,
+                        valueText = envTimeText(release, ENV_TIME_MAX), showsValue = true, real = envTimeReal(ENV_TIME_MAX),
+                    )
+                }
+                Row(Modifier.fillMaxWidth().padding(horizontal = 4.dp), horizontalArrangement = Arrangement.spacedBy(18.dp)) {
+                    VitalKnob(
+                        "ATK CRV", attackCurve, { s.setF(k("attack_power"), it, envPowerRaw(it, atkOff)) },
+                        size = 34.dp, color = VC.gold, showsValue = true,
+                        valueText = String.format(Locale.US, "%+.1f", atkPow), real = envCurveReal(atkOff),
                     )
                     VitalKnob(
-                        "ATK CRV", attackCurve, {
-                            val power = -17.5f * (it - 0.5f)
-                            s.setF(k("attack_power"), it, power + if (n == 1) 3f else 0f)
-                        },
+                        "DEC CRV", decayCurve, { s.setF(k("decay_power"), it, envPowerRaw(it, decRelOff)) },
                         size = 34.dp, color = VC.gold, showsValue = true,
-                        valueText = String.format(
-                            Locale.US, "%+.1f",
-                            -17.5f * (attackCurve - 0.5f) + if (n == 1) 3f else 0f,
-                        ),
+                        valueText = String.format(Locale.US, "%+.1f", decPow), real = envCurveReal(decRelOff),
                     )
                     VitalKnob(
-                        "DEC CRV", decayCurve, {
-                            val power = -17.5f * (it - 0.5f)
-                            s.setF(k("decay_power"), it, power + if (n == 1) 2f else 0f)
-                        },
+                        "REL CRV", releaseCurve, { s.setF(k("release_power"), it, envPowerRaw(it, decRelOff)) },
                         size = 34.dp, color = VC.gold, showsValue = true,
-                        valueText = String.format(
-                            Locale.US, "%+.1f",
-                            -17.5f * (decayCurve - 0.5f) + if (n == 1) 2f else 0f,
-                        ),
-                    )
-                    VitalKnob(
-                        "REL CRV", releaseCurve, {
-                            val power = -17.5f * (it - 0.5f)
-                            s.setF(k("release_power"), it, power + if (n == 1) 2f else 0f)
-                        },
-                        size = 34.dp, color = VC.gold, showsValue = true,
-                        valueText = String.format(
-                            Locale.US, "%+.1f",
-                            -17.5f * (releaseCurve - 0.5f) + if (n == 1) 2f else 0f,
-                        ),
+                        valueText = String.format(Locale.US, "%+.1f", relPow), real = envCurveReal(decRelOff),
                     )
                 }
             }
@@ -2943,20 +3365,274 @@ private fun EnvPanel() {
     }
 }
 
+// ── LFO ──
+
+private fun serumReadLfoPoints(w: VitalEngineWrapper?, lfo: Int): FloatArray =
+    try { w?.getLfoPoints(lfo) ?: FloatArray(0) } catch (_: Throwable) { FloatArray(0) }
+
+private fun serumReadLfoPowers(w: VitalEngineWrapper?, lfo: Int): FloatArray =
+    try { w?.getLfoPowers(lfo) ?: FloatArray(0) } catch (_: Throwable) { FloatArray(0) }
+
+/**
+ * Editor de nodos: tocar un hueco agrega un nodo, arrastrar mueve el nodo, doble toque lo borra y arrastrar el rombo
+ * del tramo cambia su curva (potencia de Vital: p = 2·ln(1/g − 1) con g = progreso a mitad de tramo).
+ * La orientación de Y y el signo de la potencia salen de SerumBridge.lfoCalibration (medido contra el motor).
+ */
+@Composable
+private fun SerumLfoNodeEditor(lfo: Int, version: Int, color: Color, modifier: Modifier = Modifier) {
+    val s = LocalSynth.current
+    val density = LocalDensity.current.density
+    val wrapper = remember(s.engine) { wrapperOf(s.engine) }
+    val calib = remember { try { SerumBridge.lfoCalibration() } catch (_: Throwable) { null } }
+    val valueIsOneMinusY = calib == null || calib.size < 2 || calib[0] > 0.5f
+    val powerSign = if (calib != null && calib.size >= 2 && calib[1] < 0f) -1f else 1f
+    var gridX by remember { mutableIntStateOf(8) }
+    var gridY by remember { mutableIntStateOf(4) }
+    var snap by remember { mutableStateOf(true) }
+    var reload by remember { mutableIntStateOf(0) }
+    var pts by remember(lfo, version, reload) { mutableStateOf(serumReadLfoPoints(wrapper, lfo)) }
+    var pows by remember(lfo, version, reload) { mutableStateOf(serumReadLfoPowers(wrapper, lfo)) }
+    var dragNode by remember { mutableIntStateOf(-1) }
+    var dragCurve by remember { mutableIntStateOf(-1) }
+    val padPx = 6f * density
+
+    fun toPx(x: Float, y: Float, w: Float, h: Float): Offset {
+        val sy = if (valueIsOneMinusY) y else 1f - y
+        return Offset(padPx + x * (w - 2f * padPx), padPx + sy * (h - 2f * padPx))
+    }
+
+    fun fromPx(o: Offset, w: Float, h: Float): Pair<Float, Float> {
+        val x = ((o.x - padPx) / (w - 2f * padPx)).coerceIn(0f, 1f)
+        val sy = ((o.y - padPx) / (h - 2f * padPx)).coerceIn(0f, 1f)
+        return Pair(x, if (valueIsOneMinusY) sy else 1f - sy)
+    }
+
+    fun snapped(v: Float, div: Int): Float = if (snap) (v * div).roundToInt() / div.toFloat() else v
+
+    fun nearestNode(o: Offset, w: Float, h: Float, r: Float): Int {
+        var best = -1
+        var bestD = r
+        for (i in 0 until pts.size / 2) {
+            val p = toPx(pts[i * 2], pts[i * 2 + 1], w, h)
+            val d = hypot(p.x - o.x, p.y - o.y)
+            if (d <= bestD) { bestD = d; best = i }
+        }
+        return best
+    }
+
+    fun handlePos(seg: Int, w: Float, h: Float): Offset? {
+        if (seg < 0 || seg >= pts.size / 2 - 1) return null
+        val x0 = pts[seg * 2]
+        val y0 = pts[seg * 2 + 1]
+        val x1 = pts[seg * 2 + 2]
+        val y1 = pts[seg * 2 + 3]
+        if (x1 - x0 < 0.02f || abs(y1 - y0) < 0.02f) return null
+        val p = pows.getOrElse(seg) { 0f } * powerSign
+        val g = serumPowerScale(0.5f, p)
+        return toPx(x0 + (x1 - x0) * 0.5f, y0 + (y1 - y0) * g, w, h)
+    }
+
+    fun nearestHandle(o: Offset, w: Float, h: Float, r: Float): Int {
+        for (seg in 0 until pts.size / 2 - 1) {
+            val hp = handlePos(seg, w, h) ?: continue
+            if (hypot(hp.x - o.x, hp.y - o.y) <= r) return seg
+        }
+        return -1
+    }
+
+    Column(modifier, verticalArrangement = Arrangement.spacedBy(4.dp)) {
+        Canvas(
+            Modifier
+                .fillMaxWidth()
+                .height(112.dp)
+                .widget()
+                .pointerInput(lfo, version) {
+                    detectTapGestures(
+                        onDoubleTap = { off ->
+                            val w = this.size.width.toFloat()
+                            val h = this.size.height.toFloat()
+                            val i = nearestNode(off, w, h, 18f * density)
+                            if (i > 0 && i < pts.size / 2 - 1) {
+                                wrapper?.removeLfoPoint(lfo, i)
+                                reload++
+                            }
+                        },
+                        onTap = { off ->
+                            val w = this.size.width.toFloat()
+                            val h = this.size.height.toFloat()
+                            if (pts.size >= 4 && nearestNode(off, w, h, 16f * density) < 0 && nearestHandle(off, w, h, 14f * density) < 0) {
+                                val raw = fromPx(off, w, h)
+                                val x = snapped(raw.first, gridX)
+                                val y = snapped(raw.second, gridY)
+                                var after = 0
+                                for (i in 0 until pts.size / 2) if (pts[i * 2] <= x) after = i
+                                wrapper?.addLfoPoint(lfo, after, x, y)
+                                reload++
+                            }
+                        },
+                    )
+                }
+                .pointerInput(lfo, version) {
+                    detectDragGestures(
+                        onDragStart = { off ->
+                            val w = this.size.width.toFloat()
+                            val h = this.size.height.toFloat()
+                            dragNode = nearestNode(off, w, h, 20f * density)
+                            dragCurve = if (dragNode >= 0) -1 else nearestHandle(off, w, h, 18f * density)
+                        },
+                        onDragEnd = { dragNode = -1; dragCurve = -1 },
+                        onDragCancel = { dragNode = -1; dragCurve = -1 },
+                        onDrag = { change, _ ->
+                            change.consume()
+                            val w = this.size.width.toFloat()
+                            val h = this.size.height.toFloat()
+                            val raw = fromPx(change.position, w, h)
+                            if (dragNode >= 0) {
+                                wrapper?.setLfoPoint(lfo, dragNode, snapped(raw.first, gridX), snapped(raw.second, gridY))
+                                pts = serumReadLfoPoints(wrapper, lfo)
+                            } else if (dragCurve >= 0 && dragCurve < pts.size / 2 - 1) {
+                                val ya = pts[dragCurve * 2 + 1]
+                                val yb = pts[dragCurve * 2 + 3]
+                                if (abs(yb - ya) > 0.001f) {
+                                    val g = ((raw.second - ya) / (yb - ya)).coerceIn(0.02f, 0.98f)
+                                    val p = (2f * kotlin.math.ln(1f / g - 1f)).coerceIn(-20f, 20f)
+                                    wrapper?.setLfoPower(lfo, dragCurve, p * powerSign)
+                                    pows = serumReadLfoPowers(wrapper, lfo)
+                                }
+                            }
+                        },
+                    )
+                }
+        ) {
+            val w = this.size.width
+            val h = this.size.height
+            for (i in 0..gridX) {
+                val x = padPx + i / gridX.toFloat() * (w - 2f * padPx)
+                drawLine(Color.White.copy(alpha = if (i * 2 == gridX) 0.14f else 0.05f), Offset(x, 0f), Offset(x, h), 1.dp.toPx())
+            }
+            for (j in 0..gridY) {
+                val y = padPx + j / gridY.toFloat() * (h - 2f * padPx)
+                drawLine(Color.White.copy(alpha = if (j * 2 == gridY) 0.14f else 0.05f), Offset(0f, y), Offset(w, y), 1.dp.toPx())
+            }
+            val n = pts.size / 2
+            if (n >= 2) {
+                val path = Path()
+                val first = toPx(pts[0], pts[1], w, h)
+                path.moveTo(first.x, first.y)
+                for (seg in 0 until n - 1) {
+                    val x0 = pts[seg * 2]
+                    val y0 = pts[seg * 2 + 1]
+                    val x1 = pts[seg * 2 + 2]
+                    val y1 = pts[seg * 2 + 3]
+                    val p = pows.getOrElse(seg) { 0f } * powerSign
+                    if (x1 - x0 < 0.0001f) {
+                        val e = toPx(x1, y1, w, h)
+                        path.lineTo(e.x, e.y)
+                    } else {
+                        val steps = 18
+                        for (st in 1..steps) {
+                            val t = st / steps.toFloat()
+                            val o = toPx(x0 + (x1 - x0) * t, y0 + (y1 - y0) * serumPowerScale(t, p), w, h)
+                            path.lineTo(o.x, o.y)
+                        }
+                    }
+                }
+                drawPath(path, color.copy(alpha = 0.25f), style = Stroke(5.dp.toPx(), cap = StrokeCap.Round, join = StrokeJoin.Round))
+                drawPath(path, color, style = Stroke(1.6.dp.toPx(), cap = StrokeCap.Round, join = StrokeJoin.Round))
+                for (seg in 0 until n - 1) {
+                    val hp = handlePos(seg, w, h) ?: continue
+                    val r = 3.5.dp.toPx()
+                    drawRect(
+                        if (seg == dragCurve) VC.gold else VC.gold.copy(alpha = 0.7f),
+                        Offset(hp.x - r, hp.y - r), Size(2f * r, 2f * r),
+                    )
+                }
+                for (i in 0 until n) {
+                    val p = toPx(pts[i * 2], pts[i * 2 + 1], w, h)
+                    drawCircle(if (i == dragNode) Color.White else color, if (i == dragNode) 6.dp.toPx() else 4.5.dp.toPx(), p)
+                    drawCircle(Color.Black.copy(alpha = 0.5f), 4.5.dp.toPx(), p, style = Stroke(1.dp.toPx()))
+                }
+            }
+        }
+        Row(
+            Modifier.fillMaxWidth().horizontalScroll(rememberScrollState()),
+            horizontalArrangement = Arrangement.spacedBy(2.dp),
+            verticalAlignment = Alignment.CenterVertically,
+        ) {
+            Txt("X", 7f, VC.labelText)
+            listOf(4, 8, 16, 32).forEach { g ->
+                Chip("$g", gridX == g, VC.modTeal, size = 7f, padH = 4.dp, padV = 3.dp, selectedText = Color.Black) { gridX = g }
+            }
+            Txt("Y", 7f, VC.labelText)
+            listOf(2, 4, 8, 16).forEach { g ->
+                Chip("$g", gridY == g, VC.modTeal, size = 7f, padH = 4.dp, padV = 3.dp, selectedText = Color.Black) { gridY = g }
+            }
+            Chip("SNAP", snap, VC.modTeal, size = 7f, padH = 4.dp, padV = 3.dp, selectedText = Color.Black) { snap = !snap }
+            Chip("FLIP H", false, VC.modTeal, size = 7f, padH = 4.dp, padV = 3.dp) {
+                wrapper?.flipLfoHorizontal(lfo); reload++
+            }
+            Chip("FLIP V", false, VC.modTeal, size = 7f, padH = 4.dp, padV = 3.dp) {
+                wrapper?.flipLfoVertical(lfo); reload++
+            }
+        }
+    }
+}
+
+/** Formas oficiales de Serum 2 (BASIC / SIDECHAIN / RHYTHMIC / AUDIOTENT) → se cargan en el LFO como nodos editables. */
+@Composable
+private fun SerumLfoShapeBrowser(lfo: Int, smooth: Boolean, onApplied: () -> Unit) {
+    var open by remember { mutableStateOf(false) }
+    var cat by remember { mutableIntStateOf(0) }
+    var current by remember(lfo) { mutableStateOf("") }
+    val shapes = remember(cat) { SerumLfoLibrary.inCategory(SerumLfoLibrary.categories[cat]) }
+    Column(verticalArrangement = Arrangement.spacedBy(3.dp)) {
+        Row(horizontalArrangement = Arrangement.spacedBy(2.dp), verticalAlignment = Alignment.CenterVertically) {
+            Chip(if (open) "SHAPES ▴" else "SHAPES ▾", open, VC.modTeal, size = 7f, padH = 4.dp, padV = 3.dp, selectedText = Color.Black) { open = !open }
+            if (current.isNotEmpty()) Txt(current, 8f, VC.modTeal, mono = true)
+        }
+        if (open) {
+            Row(Modifier.horizontalScroll(rememberScrollState()), horizontalArrangement = Arrangement.spacedBy(2.dp)) {
+                SerumLfoLibrary.categories.forEachIndexed { i, name ->
+                    Chip(name, cat == i, VC.modTeal, size = 7f, padH = 4.dp, padV = 3.dp, selectedText = Color.Black) { cat = i }
+                }
+            }
+            LazyColumn(Modifier.fillMaxWidth().height(104.dp).widget()) {
+                items(shapes) { shape ->
+                    Txt(
+                        shape.name, 8f, if (shape.name == current) VC.modTeal else VC.bodyText,
+                        modifier = Modifier.fillMaxWidth().tap {
+                            val ok = try { SerumBridge.applyLfoShape(lfo, shape.xyc, smooth) } catch (_: Throwable) { false }
+                            if (ok) { current = shape.name; onApplied() }
+                        }.padding(horizontal = 8.dp, vertical = 5.dp),
+                    )
+                }
+            }
+        }
+    }
+}
+
+// Serum: TRIG / ENV / OFF  ·  BPM / TRIP / DOT / HZ. Valores de Vital: sync_type 0 Trigger · 2 Envelope · 1 Sync (marcha libre);
+// lfo_N_sync 1 tempo · 3 triplet · 2 dotted · 0 Hz.
+private val serumLfoModes = listOf("TRIG" to 0, "ENV" to 2, "OFF" to 1)
+private val serumLfoTimes = listOf("BPM" to 1, "TRIP" to 3, "DOT" to 2, "HZ" to 0)
+
 @Composable
 private fun LfoPanel() {
     val s = LocalSynth.current
     var tab by remember { mutableIntStateOf(0) }
+    var shapeVersion by remember { mutableIntStateOf(0) }
     val n = tab + 1
     fun k(suffix: String) = "lfo_${n}_$suffix"
-    val shape = s.i(k("shape_ui"), 1)
     val smooth = s.b(k("smooth_mode"))
     val rate = s.f(k("frequency"), 0.5f)        // log2(Hz) = 1, igual que random_N_frequency
     val sync = s.i(k("sync"), 1)
     val tempo = s.i(k("tempo"), 8)              // 1/4, default de Vital (igual que RND)
     val syncType = s.i(k("sync_type"), 0)
-    val target = s.i(k("target"), 0)
-    val isHz = sync == 0
+    val scope = rememberCoroutineScope()
+    val isHz = sync == 0 || sync == 4
+    val tempoMax = tempoNames.size - 1
+    val tempoIdx = tempo.coerceIn(1, tempoMax)
+    val rateDest = if (sync in 1..3) k("tempo") else k("frequency")
 
     Panel(Modifier.fillMaxWidth()) {
         Column(Modifier.fillMaxWidth()) {
@@ -2973,13 +3649,15 @@ private fun LfoPanel() {
                 LinkButton("lfo_$n")
             }
             Column(Modifier.padding(8.dp), verticalArrangement = Arrangement.spacedBy(6.dp)) {
-                LfoShapePreview(shape, smooth, VC.modTeal, Modifier.fillMaxWidth().height(64.dp))
+                SerumLfoNodeEditor(tab, shapeVersion, VC.modTeal)
+                SerumLfoShapeBrowser(tab, smooth) { shapeVersion++ }
 
                 Row(horizontalArrangement = Arrangement.spacedBy(2.dp)) {
                     listOf("TRI" to 1, "SIN" to 3, "SQ" to 2, "SAW" to 4).forEach { (name, code) ->
                         Chip(name, false, VC.modTeal, size = 7f, padH = 4.dp, padV = 3.dp) {
                             s.setUi(k("shape_ui"), code.toFloat())
                             s.engine.setLfoShape(tab, code)
+                            shapeVersion++
                         }
                     }
                     Chip("SMOOTH", smooth, VC.modTeal, size = 7f, padH = 4.dp, padV = 3.dp, selectedText = Color.Black) {
@@ -2989,21 +3667,28 @@ private fun LfoPanel() {
 
                 Row(Modifier.fillMaxWidth().padding(horizontal = 4.dp), horizontalArrangement = Arrangement.SpaceBetween, verticalAlignment = Alignment.Top) {
                     val rateText = when {
-                        isHz -> lfoHzText(rate)
+                        sync == 0 -> lfoHzText(rate)
                         sync == 4 -> "KEY"
-                        else -> (tempoNames.getOrNull(tempo) ?: "") + (if (sync == 2) " D" else if (sync == 3) " T" else "")
+                        else -> (tempoNames.getOrNull(tempoIdx) ?: "") + (if (sync == 2) " D" else if (sync == 3) " T" else "")
                     }
-                    // mapping.py: la modulación de RATE va a lfo_N_tempo cuando el LFO está sincronizado y a lfo_N_frequency en Hz.
+                    // En BPM / TRIP / DOT el knob recorre las divisiones (1/64 … 32/1); en HZ, la frecuencia.
+                    // mapping.py: la modulación de RATE va a lfo_N_tempo con el LFO sincronizado y a lfo_N_frequency en Hz.
                     VitalKnob(
-                        "RATE", rate, { s.setF(k("frequency"), it, it * 16f - 7f) },
+                        "RATE",
+                        if (isHz) rate else (tempoIdx - 1) / (tempoMax - 1).toFloat(),
+                        { v ->
+                            if (isHz) s.setF(k("frequency"), v, v * 16f - 7f)
+                            else s.setI(k("tempo"), (1 + (v * (tempoMax - 1)).roundToInt()).coerceIn(1, tempoMax))
+                        },
                         size = 32.dp, color = VC.modTeal,
-                        modDestination = if (sync in 1..3) k("tempo") else k("frequency"),
+                        modDestination = rateDest,
                         valueText = rateText, showsValue = true,
+                        real = if (isHz) lfoHzReal else lfoTempoReal(tempoMax),
                     )
-                    VitalKnob("PHASE", s.f(k("phase"), 0f), { s.setF(k("phase"), it) }, size = 32.dp, color = VC.modTeal, modDestination = k("phase"))
-                    VitalKnob("AMT", s.f(k("amount"), if (n == 1) 0.3f else 0f), { s.setF(k("amount"), it) }, size = 32.dp, color = VC.modTeal)
+                    VitalKnob("PHASE", s.f(k("phase"), 0f), { s.setF(k("phase"), it) }, size = 32.dp, color = VC.modTeal, modDestination = k("phase"), showsValue = true, real = KnobReal.linear(0f, 360f, "°", 0))
+                    VitalKnob("AMT", s.f(k("amount"), if (n == 1) 0.3f else 0f), { s.setF(k("amount"), it) }, size = 32.dp, color = VC.modTeal, showsValue = true)
                     Row(horizontalArrangement = Arrangement.spacedBy(2.dp)) {
-                        listOf(0 to "TRIG", 2 to "ENV", 1 to "FREE").forEach { (type, name) ->
+                        serumLfoModes.forEach { (name, type) ->
                             Chip(name, syncType == type, VC.modTeal, size = 7f, padH = 4.dp, padV = 3.dp, selectedText = Color.Black) {
                                 s.setI(k("sync_type"), type)
                             }
@@ -3012,50 +3697,65 @@ private fun LfoPanel() {
                 }
 
                 Row(Modifier.horizontalScroll(rememberScrollState()), horizontalArrangement = Arrangement.spacedBy(2.dp)) {
-                    listOf("SEC", "TEMPO", "DOT", "TRIP", "KEY").forEachIndexed { idx, name ->
-                        Chip(name, sync == idx, VC.modTeal, size = 7f, padH = 4.dp, padV = 3.dp, selectedText = Color.Black) {
-                            s.setI(k("sync"), idx)
+                    serumLfoTimes.forEach { (name, code) ->
+                        Chip(name, sync == code, VC.modTeal, size = 7f, padH = 4.dp, padV = 3.dp, selectedText = Color.Black) {
+                            s.setI(k("sync"), code)
                         }
                     }
                 }
 
-                if (sync in 1..3) {
-                    Row(
-                        Modifier.clip(RoundedCornerShape(3.dp)).background(VC.widgetBg),
-                        verticalAlignment = Alignment.CenterVertically,
-                    ) {
-                        KnobLabel("TEMPO")
-                        Box(Modifier.size(20.dp, 22.dp).tap { s.setI(k("tempo"), max(0, tempo - 1)) }, contentAlignment = Alignment.Center) {
-                            Chevron(0, VC.labelText)
-                        }
-                        Txt(tempoNames.getOrNull(tempo) ?: "", 9f, VC.modTeal, mono = true, align = TextAlign.Center, modifier = Modifier.width(34.dp))
-                        Box(Modifier.size(20.dp, 22.dp).tap { s.setI(k("tempo"), min(tempoNames.size - 1, tempo + 1)) }, contentAlignment = Alignment.Center) {
-                            Chevron(1, VC.labelText)
+                // LFO -> LFO RATE: otro LFO modula la velocidad de este (lfo_M -> lfo_N_frequency / lfo_N_tempo).
+                Row(Modifier.horizontalScroll(rememberScrollState()), horizontalArrangement = Arrangement.spacedBy(2.dp), verticalAlignment = Alignment.CenterVertically) {
+                    Txt("RATE MOD", 7f, VC.labelText)
+                    for (i in 1..8) {
+                        if (i == n) continue
+                        val src = "lfo_$i"
+                        val conn = s.modsTo(rateDest).firstOrNull { it.source == src }
+                        val active = conn != null && conn.amount != 0f
+                        Chip("L$i", active, VC.modRing, size = 7f, padH = 4.dp, padV = 3.dp, selectedText = Color.Black) {
+                            if (active) s.removeMod(src, rateDest) else s.setModAmount(src, rateDest, 0.5f)
                         }
                     }
                 }
+                val rateMod = s.modsTo(rateDest).firstOrNull { it.source.startsWith("lfo_") && it.amount != 0f }
+                if (rateMod != null) {
+                    Column(Modifier.fillMaxWidth().padding(horizontal = 4.dp)) {
+                        Txt("L${rateMod.source.substringAfterLast('_')} → RATE  ${modPercent(rateMod.amount)}", 8f, VC.modRing, mono = true)
+                        ModAmountSlider(rateMod.amount) { s.setModAmount(rateMod.source, rateDest, it) }
+                    }
+                }
 
-                // FADE / DELAY: mapping.py (LFO Rise / Delay) los lleva a lfo_N_fade_time / lfo_N_delay_time con 4 s a fondo.
+                // RISE (fade_time) y DELAY (delay_time): mapping.py los lleva a lfo_N_fade_time / lfo_N_delay_time, 4 s a fondo.
                 Row(Modifier.fillMaxWidth().padding(horizontal = 4.dp), horizontalArrangement = Arrangement.spacedBy(14.dp)) {
                     val fade = s.f(k("fade_time"), 0f)
                     val dly = s.f(k("delay_time"), 0f)
                     VitalKnob(
-                        "FADE", fade, { s.setF(k("fade_time"), it, it * 4f) },
-                        size = 28.dp, color = VC.modTeal, modDestination = k("fade_time"),
-                        valueText = String.format(Locale.US, "%.2f s", fade * 4f), showsValue = true,
-                    )
-                    VitalKnob(
                         "DELAY", dly, { s.setF(k("delay_time"), it, it * 4f) },
                         size = 28.dp, color = VC.modTeal, modDestination = k("delay_time"),
-                        valueText = String.format(Locale.US, "%.2f s", dly * 4f), showsValue = true,
+                        valueText = secondsText(dly * 4f), showsValue = true, real = lfoSecondsReal,
+                    )
+                    VitalKnob(
+                        "RISE", fade, { s.setF(k("fade_time"), it, it * 4f) },
+                        size = 28.dp, color = VC.modTeal, modDestination = k("fade_time"),
+                        valueText = secondsText(fade * 4f), showsValue = true, real = lfoSecondsReal,
                     )
                 }
 
                 Row(Modifier.horizontalScroll(rememberScrollState()), horizontalArrangement = Arrangement.spacedBy(2.dp)) {
                     lfoTargetNames.forEachIndexed { idx, name ->
-                        Chip(name, target == idx, VC.modTeal, size = 7f, padH = 4.dp, padV = 3.dp, selectedText = Color.Black) {
+                        // Encendido = hay modulación lfo_N → destino en el motor (modsByDest, igual que RATE MOD).
+                        val src = "lfo_$n"
+                        val dest = lfoTargetDestinations[idx]
+                        val active = s.modsTo(dest).any { it.source == src && it.amount != 0f }
+                        Chip(name, active, VC.modTeal, size = 7f, padH = 4.dp, padV = 3.dp, selectedText = Color.Black) {
                             s.setUi(k("target"), idx.toFloat())
                             s.engine.setLfoTarget(tab, idx)
+                            // Releer el motor ya (sin esperar el refresco periódico) y, si conectó, llevar AMT a 0.35.
+                            scope.launch {
+                                val json = withContext(Dispatchers.Default) { s.readEngineModulations() } ?: return@launch
+                                s.applyEngineModulations(json)
+                                if (s.modsTo(dest).any { it.source == src && it.amount != 0f }) s.setF(k("amount"), 0.35f)
+                            }
                         }
                     }
                 }
@@ -3145,6 +3845,11 @@ private fun RandomPanel() {
                         size = 32.dp, color = VC.gold,
                         modDestination = if (sync in 1..3) k("tempo") else k("frequency"),
                         valueText = syncedRateText(rate, sync, tempo), showsValue = true,
+                        real = KnobReal(
+                            lfoHzReal.lo, lfoHzReal.hi, lfoHzReal.unit, lfoHzReal.decimals,
+                            if (sync in 1..3) "En TEMPO / DOT / TRIP la velocidad audible la da el selector TEMPO; este valor es la frecuencia base." else null,
+                            lfoHzReal.toReal, lfoHzReal.fromReal, lfoHzReal.fmt,
+                        ),
                     )
                     // STEREO
                     Column(horizontalAlignment = Alignment.CenterHorizontally, verticalArrangement = Arrangement.spacedBy(4.dp)) {

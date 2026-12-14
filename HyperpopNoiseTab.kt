@@ -96,6 +96,7 @@ import kotlin.random.Random
  * (Java_com_vitalsynth_NoiseSamplerBridge_loadSamples), por lo que NO hace falta
  * modificarlo. No se toca ningún DSP / FM / envolvente / efecto del motor.
  */
+@androidx.annotation.Keep
 private object NoiseSamplerBridge {
     init { try { System.loadLibrary("vital_jni") } catch (_: Throwable) {} }
     external fun loadSamples(samples: FloatArray, sampleRate: Int, sampleName: String): Boolean

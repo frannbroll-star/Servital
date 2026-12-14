@@ -272,6 +272,35 @@ class VitalEngineWrapper {
     fun modulationDestinationNames(unused: Boolean = false): List<String> =
         if (isReady) try { modulationDestinationNames().toList() } catch (e: Throwable) { emptyList() } else emptyList()
 
+    // ── Editor de nodos del LFO (VoiceCards.kt · SerumLfoNodeEditor) ─────────────────────────────────────
+    // Misma convención: público con `unused` + external privado con el nombre exacto de jni_bridge.cpp.
+
+    /** Puntos del LFO: x0, y0, x1, y1, … (null si no hay). */
+    fun getLfoPoints(lfo: Int, unused: Boolean = false): FloatArray? =
+        if (isReady) getLfoPoints(lfo) else null
+
+    /** Potencia (curva) del tramo que sale de cada punto, -20…20. */
+    fun getLfoPowers(lfo: Int, unused: Boolean = false): FloatArray? =
+        if (isReady) getLfoPowers(lfo) else null
+
+    fun setLfoPoint(lfo: Int, index: Int, x: Float, y: Float, unused: Boolean = false): Boolean =
+        isReady && setLfoPoint(lfo, index, x, y)
+
+    fun addLfoPoint(lfo: Int, afterIndex: Int, x: Float, y: Float, unused: Boolean = false): Boolean =
+        isReady && addLfoPoint(lfo, afterIndex, x, y)
+
+    fun removeLfoPoint(lfo: Int, index: Int, unused: Boolean = false): Boolean =
+        isReady && removeLfoPoint(lfo, index)
+
+    fun setLfoPower(lfo: Int, index: Int, value: Float, unused: Boolean = false): Boolean =
+        isReady && setLfoPower(lfo, index, value)
+
+    fun flipLfoHorizontal(lfo: Int, unused: Boolean = false): Boolean =
+        isReady && flipLfoHorizontal(lfo)
+
+    fun flipLfoVertical(lfo: Int, unused: Boolean = false): Boolean =
+        isReady && flipLfoVertical(lfo)
+
     fun startRecording(pfd: ParcelFileDescriptor): Boolean =
         if (isReady) startRecording(pfd.detachFd()) else false
 
@@ -399,4 +428,12 @@ class VitalEngineWrapper {
     private external fun modulationDestinationNames(): Array<String>
     private external fun startRecording(fd: Int): Boolean
     private external fun stopRecording()
+    private external fun getLfoPoints(lfo: Int): FloatArray?
+    private external fun getLfoPowers(lfo: Int): FloatArray?
+    private external fun setLfoPoint(lfo: Int, index: Int, x: Float, y: Float): Boolean
+    private external fun addLfoPoint(lfo: Int, afterIndex: Int, x: Float, y: Float): Boolean
+    private external fun removeLfoPoint(lfo: Int, index: Int): Boolean
+    private external fun setLfoPower(lfo: Int, index: Int, value: Float): Boolean
+    private external fun flipLfoHorizontal(lfo: Int): Boolean
+    private external fun flipLfoVertical(lfo: Int): Boolean
 }
