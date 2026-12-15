@@ -71,15 +71,15 @@ import kotlin.random.Random
  * ESTADÍSTICAS AGREGADAS por banco para fijar rangos de diseño. Cada preset
  * es una receta original que cae dentro de esos rangos.
  *
- * Medición (44.1 kHz, mono-mix, 195 archivos; script en analysis/analyze_wavs.py):
+ * Medición (44.1 kHz, mono-mix, 151 archivos; script en analysis/analyze_wavs.py):
  *
- *  Analog (61)        Ciclos periódicos de 2048·k muestras (2048…12288, algunos
- *                     largos). Espectro tipo diente de sierra: pendiente log-log
- *                     de armónicos 1..10 con mediana −1.27 (p10 −2.28, p90 −0.68);
- *                     57/60 "saw-like", 2 senoidales, 1 impar. Armónicos
- *                     relativos medianos h1..h11 = 1, .39, .24, .11, .08, .07,
- *                     .06, .056, .045, .068, .021. → 25 recetas aditivas con
- *                     morph multi-frame (ping-pong para loop sin salto).
+ *  Analog (17)        Ruidos sostenidos (loop) de 0.6–3.8 s de osciladores y chips
+ *                     analógicos (carpeta Noises/Analog). Envolvente plana,
+ *                     espectro medido en 19 bandas de media octava; 4 de ellos
+ *                     con senos estables (hum de 60 Hz + parciales agudos, silbido
+ *                     de chip en 3.7 / 11.1 / 18.5 kHz). → ruido blanco moldeado por
+ *                     un banco de filtros pasa-banda + senos aditivos; el error
+ *                     medido vs. el original es ≤ 2.5 dB por octava.
  *  Attacks_Kick (64)  Transitorios de 1.4–46 ms (mediana 10 ms). Ataque ≈2.8 ms,
  *                     −40 dB a ≈19 ms, pico espectral mediana 248 Hz (p10–p90
  *                     129–902 Hz), centroide mediano 630 Hz. → seno con barrido
@@ -103,8 +103,6 @@ private object NoiseSamplerBridge {
 }
 
 private const val GEN_SR = 44100
-private const val CYCLE = 2048
-private const val MAX_HARM = 512
 
 // ═════════════════════════════════════════════════════════════════════════════
 //  DSP helpers
@@ -241,168 +239,125 @@ private fun karplus(freq: Double, sec: Double, loss: Double, seed: Int, bright: 
 }
 
 // ═════════════════════════════════════════════════════════════════════════════
-//  BANK 0 · ANALOG — ciclos aditivos de 2048 muestras con morph por frames
+//  BANK 0 · ANALOG — ruidos de osciladores / chips analógicos (síntesis procedural)
 // ═════════════════════════════════════════════════════════════════════════════
 
-private class AnalogDef(
+/** Número de bandas (de media octava, 31.5 Hz … ~16 kHz) con las que se moldea el ruido blanco. */
+private const val AN_BANDS = 19
+private val AN_CENTERS = DoubleArray(AN_BANDS) { 31.5 * 2.0.pow(it / 2.0) }
+
+/**
+ * Receta de un ruido Analog: ruido blanco determinista que pasa por AN_BANDS filtros pasa-banda (Q 2.87) cuyas
+ * ganancias `gains` reproducen el espectro medio medido del original; `tones` = pares (Hz, amplitud) de senos
+ * estables (hum, silbidos, armónicos de chip) medidos en el original. Todo se calcula con matemática propia:
+ * no se guarda ni se copia ninguna muestra PCM.
+ */
+private class AnalogNoiseDef(
     val name: String,
-    val frames: Int,
-    val amp: (Int, Float) -> Double,
-    val phase: ((Int, Float) -> Double)? = null,
-    val shaper: ((Float, Float) -> Float)? = null,
+    val durSec: Double,
+    val gains: DoubleArray,
+    val tones: DoubleArray = DoubleArray(0),
 )
 
-private val SIN_TAB = DoubleArray(CYCLE) { sin(2.0 * PI * it / CYCLE) }
-private val COS_TAB = DoubleArray(CYCLE) { cos(2.0 * PI * it / CYCLE) }
-
-/** Espectro medio medido de los ciclos Analog (h1..h11). */
-private val MEDIAN_ANALOG = doubleArrayOf(1.0, 0.393, 0.243, 0.114, 0.078, 0.07, 0.058, 0.056, 0.045, 0.068, 0.021)
-
-private fun triAmp(h: Int): Double =
-    if (h % 2 == 1) (if (((h - 1) / 2) % 2 == 0) 1.0 else -1.0) / (h * h).toDouble() else 0.0
-
-private val analogDefs: List<AnalogDef> = listOf(
-    AnalogDef("Saw", 1, { h, _ -> 1.0 / h }),
-    AnalogDef("Saw Soft", 1, { h, _ -> h.toDouble().pow(-1.27) }),
-    AnalogDef("Saw Bright", 1, { h, _ -> h.toDouble().pow(-0.7) }),
-    AnalogDef("Square", 1, { h, _ -> if (h % 2 == 1) 1.0 / h else 0.0 }),
-    AnalogDef("Triangle", 1, { h, _ -> triAmp(h) }),
-    AnalogDef("Sub Sine", 1, { h, _ -> if (h == 1) 1.0 else 0.0 }),
-    AnalogDef("Median Analog", 1, { h, _ -> if (h <= MEDIAN_ANALOG.size) MEDIAN_ANALOG[h - 1] else 0.0 }),
-    AnalogDef("Pulse 25", 1, { h, _ -> sin(PI * h * 0.25) / h }),
-    AnalogDef("Pulse 12", 1, { h, _ -> sin(PI * h * 0.125) / h }),
-    AnalogDef("PWM Sweep", 8, { h, m -> sin(PI * h * (0.5 - 0.42 * m)) / h }),
-    AnalogDef("Saw Octaves", 1, { h, _ -> (1.0 / h) * (if ((h and (h - 1)) == 0) 2.2 else 1.0) }),
-    AnalogDef("Hollow Saw", 1, { h, _ -> if (h % 2 == 1) 1.0 / h else 0.15 / h }),
-    AnalogDef("Formant Saw", 1, { h, _ -> (1.0 / h) * (1.0 + 3.0 * exp(-((h - 6.0) / 1.5).pow(2))) }),
-    AnalogDef("Ripple Saw", 1, { h, _ -> (1.0 / h) * (1.0 + 0.6 * cos(h * 0.8)) }),
-    AnalogDef("Saw to Square", 8, { h, m -> (1.0 / h) * (if (h % 2 == 0) (1.0 - m) else 1.0) }),
-    AnalogDef("Sine to Saw", 8, { h, m -> if (h == 1) 1.0 else m / h.toDouble() }),
-    AnalogDef("Tri to Saw", 8, { h, m -> triAmp(h) * (1.0 - m) + (1.0 / h) * m }),
-    AnalogDef("Drift Saw", 6, { h, _ -> 1.0 / h }, { h, m -> 0.9 * m * sin(h * 1.3) }),
-    AnalogDef("Phase Warp", 8, { h, _ -> 1.0 / h }, { h, m -> 0.012 * h * h * (0.3 + m) }),
-    AnalogDef("Buzz Saw", 1, { h, _ -> h.toDouble().pow(-0.9) }, { h, _ -> ((h * 2654435761L) and 0xFFFFL) / 65536.0 * 2.0 * PI }),
-    AnalogDef("Reed", 1, { h, _ -> h.toDouble().pow(-1.1) * (if (h % 2 == 0) 1.6 else 1.0) }),
-    AnalogDef("Comb Saw", 8, { h, m -> (1.0 / h) * (0.25 + abs(sin(PI * h * (0.1 + 0.1 * m)))) }),
-    AnalogDef("Driven Saw", 1, { h, _ -> 1.0 / h }, null, { x, _ -> tanh(x * 3f) }),
-    AnalogDef("Fold Sine", 8, { h, _ -> if (h == 1) 1.0 else 0.0 }, null, { x, m -> sin(x * (1.2f + 4.8f * m) * 1.5707964f) }),
-    AnalogDef(
-        "Sub Octaves", 1,
-        { h, _ ->
-            when (h) {
-                1 -> 1.0
-                2 -> 0.55
-                4 -> 0.3
-                8 -> 0.15
-                else -> 0.0
-            }
-        },
+private val analogDefs: List<AnalogNoiseDef> = listOf(
+    AnalogNoiseDef(
+        "ARP circuit", 1.8,
+        doubleArrayOf(0.1623, 0.0679, 1.2405, 0.304, 0.5274, 0.6719, 0.4737, 0.5463, 0.4642, 0.3784, 0.3679, 0.5002, 0.5705, 0.5944, 0.535, 0.3758, 0.2951, 0.3085, 0.3101),
+        doubleArrayOf(982.3, 0.0144),
+    ),
+    AnalogNoiseDef(
+        "ARP pink", 3.07,
+        doubleArrayOf(3.1266, 1.5936, 0.8438, 0.698, 0.5701, 0.642, 0.5256, 0.5367, 0.5223, 0.5564, 0.5408, 0.5478, 0.545, 0.5351, 0.4991, 0.4777, 0.4189, 0.4232, 0.2913),
+    ),
+    AnalogNoiseDef(
+        "ARP white", 1.62,
+        doubleArrayOf(1.7989, 1.2269, 0.5147, 0.7514, 0.7626, 0.7253, 0.6386, 0.7183, 0.7435, 0.6343, 0.6912, 0.6815, 0.6619, 0.6856, 0.6692, 0.5713, 0.5253, 0.5265, 0.3568),
+    ),
+    AnalogNoiseDef(
+        "AlphaNz", 3.75,
+        doubleArrayOf(1.3816, 1.7131, 1.5312, 1.5191, 1.2961, 1.332, 0.9106, 0.8844, 0.8046, 0.6803, 0.6829, 0.6369, 0.6647, 0.6442, 0.6467, 0.6346, 0.6013, 0.5186, 0.2605),
+    ),
+    AnalogNoiseDef(
+        "BrightWhite", 1.55,
+        doubleArrayOf(0.1138, 0.428, 0.4946, 0.5136, 0.6804, 0.5819, 0.5787, 0.6702, 0.5454, 0.6505, 0.6382, 0.6081, 0.5998, 0.6343, 0.6348, 0.6829, 0.7675, 1.0649, 1.1813),
+    ),
+    AnalogNoiseDef(
+        "J 60", 1.14,
+        doubleArrayOf(0.1769, 0.5277, 0.349, 0.5873, 0.5188, 0.4823, 0.6261, 0.5812, 0.5602, 0.5963, 0.5245, 0.5312, 0.5007, 0.4285, 0.3355, 0.2159, 0.1447, 0.0953, 0.069),
+    ),
+    AnalogNoiseDef(
+        "J106", 1.18,
+        doubleArrayOf(0.4524, 1.1779, 0.9108, 0.9893, 0.8097, 0.7632, 0.492, 0.5524, 0.5626, 0.5067, 0.5317, 0.5235, 0.4614, 0.4223, 0.32, 0.2214, 0.1501, 0.1125, 0.0745),
+    ),
+    AnalogNoiseDef(
+        "J106 Chorus", 2.15,
+        doubleArrayOf(1.1159, 1.8811, 1.822, 0.3681, 0.0537, 0.4931, 0.6445, 0.5883, 0.6105, 0.5286, 0.5692, 0.4821, 0.4244, 0.3481, 0.2217, 0.1276, 0.074, 0.0633, 0.0465),
+    ),
+    AnalogNoiseDef(
+        "J106 HP", 1.8,
+        doubleArrayOf(0.0143, 0.0506, -0.077, -0.0417, -0.0582, -0.0258, 0.0533, 0.0694, 0.1883, 0.3005, 0.412, 0.5333, 0.5238, 0.4893, 0.3826, 0.2705, 0.1648, 0.1209, 0.0747),
+    ),
+    AnalogNoiseDef(
+        "J106 HP_Cho", 1.68,
+        doubleArrayOf(0.0021, 0.0214, 0.0885, 0.0947, -0.0532, -0.1422, -0.1675, 0.0271, 0.1735, 0.3618, 0.4821, 0.549, 0.6065, 0.5044, 0.3219, 0.1954, 0.1083, 0.0861, 0.0625),
+    ),
+    AnalogNoiseDef(
+        "J8", 2.22,
+        doubleArrayOf(-0.1228, 0.0105, 0.0797, 0.1107, 0.127, 0.2124, 0.2219, 0.2403, 0.2379, 0.2307, 0.2406, 0.2211, 0.2364, 0.2284, 0.2326, 0.2338, 0.2455, 0.2938, 0.2234),
+    ),
+    AnalogNoiseDef(
+        "MicrKrg Noise", 1.81,
+        doubleArrayOf(1.2273, 1.2577, 1.4268, 1.3585, 1.534, 1.2237, 1.283, 0.9275, 0.8647, 0.689, 0.6908, 0.6415, 0.6546, 0.5486, 0.3632, -0.1125, -0.5787, 0.0906, 0.5956),
+    ),
+    AnalogNoiseDef(
+        "OrganNoise", 1.78,
+        doubleArrayOf(0.5063, -0.1671, 2.7066, 0.2058, 0.845, 0.6982, 0.6596, 0.675, 0.5972, 0.5876, 0.5152, 0.41, 0.2882, 0.2322, 0.1655, 0.1504, 0.1458, 0.1956, 0.2007),
+        doubleArrayOf(59.9, 0.2789, 4194.1, 0.0152, 5829.2, 0.0114, 6126.7, 0.0121, 7054.6, 0.0105, 7670.7, 0.0109, 7901.8, 0.0105),
+    ),
+    AnalogNoiseDef(
+        "SH1 Noise", 2.0,
+        doubleArrayOf(0.654, 0.7031, 0.8313, 1.0289, 0.8214, 0.909, 0.8284, 0.941, 0.8361, 0.8171, 0.8239, 0.7739, 0.6896, 0.4469, 0.1132, -0.3687, -0.5157, 0.255, -0.0007),
+    ),
+    AnalogNoiseDef(
+        "SID drone", 0.58,
+        doubleArrayOf(0.4569, 0.4704, 2.9134, -0.2328, 1.3506, -0.1051, -0.7524, 0.4258, 0.2376, 0.1849, 0.3283, 0.054, 0.2092, 0.1697, 0.0724, 0.0675, 0.0806, 0.0506, 0.0334),
+        doubleArrayOf(3704.9, 0.2705, 11114.8, 0.0666, 18524.7, 0.0311, 1682.7, 0.0236, 3485.9, 0.0129, 1803.0, 0.0132, 3606.2, 0.0169, 1562.6, 0.0185),
+    ),
+    AnalogNoiseDef(
+        "SID noise", 2.69,
+        doubleArrayOf(0.5727, 0.7509, 0.9814, 0.7805, 0.8851, 0.8677, 1.0345, 0.8842, 0.974, 0.8695, 0.8871, 0.7544, 0.5849, 0.5026, 0.4049, 0.4781, 0.413, 0.1703, 0.2614),
+    ),
+    AnalogNoiseDef(
+        "SID whine", 0.58,
+        doubleArrayOf(0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0),
+        doubleArrayOf(3704.9, 0.005, 11114.8, 0.1571, 18524.7, 0.0734, 3485.9, 0.0001, 3606.2, 0.0002, 1681.5, 0.0, 1804.4, 0.0, 5649.8, 0.004),
     ),
 )
 
-/**
- * Familia paramétrica para los ciclos extra: pendiente espectral p (amp ∝ h^-p), relación par/impar e y
- * armónico de corte c (por encima cae rápido; c ≥ 48 = sin corte). A = primer frame, B = último; en medio se interpola.
- */
-private fun morphAmp(
-    pA: Double, eA: Double, cA: Double,
-    pB: Double, eB: Double, cB: Double,
-): (Int, Float) -> Double = { h, m ->
-    val p = pA + (pB - pA) * m
-    val e = eA + (eB - eA) * m
-    val c = (cA + (cB - cA) * m) * 1.2
-    val roll = if (c < 48.0) 1.0 / (1.0 + (h / c).pow(8)) else 1.0
-    h.toDouble().pow(-p) * (if (h % 2 == 0) e else 1.0) * roll
-}
-
-private fun morphDef(
-    name: String, frames: Int,
-    pA: Double, eA: Double, cA: Double,
-    pB: Double, eB: Double, cB: Double,
-): AnalogDef = AnalogDef(name, frames, morphAmp(pA, eA, cA, pB, eB, cB))
-
-/** Ciclos adicionales (síntesis aditiva paramétrica, sin muestras): name, frames, (p, e, c) del primer y del último frame. */
-private val analogExtraDefs: List<AnalogDef> = listOf(
-    morphDef("Buzz 1", 8, 0.14, 0.96, 64.0, 0.08, 0.89, 64.0),
-    morphDef("Morph 1", 8, 1.13, 0.44, 31.0, 0.14, 0.89, 64.0),
-    morphDef("Morph 2", 8, 1.34, 1.11, 12.0, 0.0, 1.6, 64.0),
-    morphDef("Saw 1", 8, 0.91, 0.44, 19.0, 0.5, 0.91, 64.0),
-    morphDef("Hollow 1", 8, 0.78, 0.02, 33.0, 0.79, 0.03, 33.0),
-    morphDef("Morph 3", 2, 1.01, 0.66, 31.0, 0.72, 0.07, 25.0),
-    morphDef("Morph 4", 6, 1.0, 0.67, 33.0, 0.75, 1.6, 64.0),
-    morphDef("Saw 2", 6, 1.02, 0.69, 32.0, 0.91, 1.03, 64.0),
-    morphDef("Saw 3", 8, 0.98, 1.43, 64.0, 0.99, 1.34, 64.0),
-    morphDef("Morph 5", 2, 1.0, 0.67, 33.0, 1.0, 0.01, 33.0),
-    morphDef("Saw 4", 8, 1.01, 0.68, 33.0, 1.0, 0.68, 33.0),
-    morphDef("Saw 5", 8, 1.03, 0.73, 64.0, 1.04, 0.85, 64.0),
-    morphDef("Saw 6", 1, 1.04, 0.7, 31.0, 1.04, 0.7, 31.0),
-    morphDef("Saw 7", 4, 1.14, 0.57, 18.0, 0.96, 0.83, 64.0),
-    morphDef("Saw 8", 8, 1.0, 0.7, 64.0, 1.22, 0.52, 31.0),
-    morphDef("Saw 9", 8, 1.2, 0.48, 17.0, 1.05, 0.48, 19.0),
-    morphDef("Morph 6", 2, 1.31, 0.67, 22.0, 0.98, 0.01, 13.0),
-    morphDef("Saw 10", 8, 1.14, 0.67, 35.0, 1.27, 0.32, 30.0),
-    morphDef("Hollow 2", 3, 1.53, 0.02, 5.0, 0.96, 0.2, 24.0),
-    morphDef("Saw 11", 8, 1.56, 0.68, 19.0, 1.02, 0.39, 20.0),
-    morphDef("Morph 7", 4, 1.67, 0.03, 5.0, 1.03, 0.84, 64.0),
-    morphDef("Morph 8", 3, 1.04, 0.67, 32.0, 1.79, 0.08, 5.0),
-    morphDef("Morph 9", 6, 1.86, 0.05, 3.0, 1.03, 0.79, 64.0),
-    morphDef("Saw 12", 8, 1.78, 0.14, 5.0, 1.15, 0.39, 38.0),
-    morphDef("Morph 10", 4, 0.97, 0.02, 13.0, 2.09, 0.0, 5.0),
-    morphDef("Morph 11", 3, 2.22, 0.02, 1.0, 1.0, 0.67, 33.0),
-    morphDef("Saw 13", 8, 1.33, 0.69, 24.0, 2.0, 0.54, 9.0),
-    morphDef("Morph 12", 6, 0.86, 1.21, 64.0, 2.6, 0.01, 3.0),
-    morphDef("Morph 13", 8, 2.69, 1.6, 8.0, 1.03, 1.33, 64.0),
-    morphDef("Morph 14", 7, 2.2, 0.39, 8.0, 2.17, 0.93, 7.0),
-    morphDef("Morph 15", 5, 2.69, 0.0, 3.0, 1.83, 0.3, 18.0),
-    morphDef("Morph 16", 5, 6.0, 0.0, 1.0, 0.59, 0.02, 31.0),
-    morphDef("Morph 17", 6, 1.4, 0.06, 3.0, 6.0, 0.0, 1.0),
-    morphDef("Morph 18", 6, 6.0, 0.0, 1.0, 2.0, 0.0, 5.0),
-    morphDef("Morph 19", 2, 6.0, 0.0, 1.0, 2.79, 0.39, 4.0),
-    morphDef("Sine 1", 8, 6.0, 0.0, 1.0, 6.0, 0.0, 1.0),
-)
-
-private fun synthCycle(def: AnalogDef, m: Float): FloatArray {
-    val acc = DoubleArray(CYCLE)
-    val mask = CYCLE - 1
-    for (h in 1..MAX_HARM) {
-        val a = def.amp(h, m)
-        if (abs(a) < 1e-5) continue
-        val ph = def.phase?.invoke(h, m) ?: 0.0
-        val ca = a * cos(ph)
-        val sa = a * sin(ph)
-        for (i in 0 until CYCLE) {
-            val idx = (h * i) and mask
-            acc[i] += ca * SIN_TAB[idx] + sa * COS_TAB[idx]
+private fun synthAnalogNoise(d: AnalogNoiseDef, seed: Int): FloatArray {
+    val rng = Random(seed)
+    val n = max(16, (d.durSec * GEN_SR).toInt())
+    val bands = Array(AN_BANDS) { Biquad(2, AN_CENTERS[it], 2.87) }
+    // Frecuencia de cada seno ajustada a un número entero de ciclos del buffer → el loop cierra sin salto.
+    val nt = d.tones.size / 2
+    val tf = DoubleArray(nt) { k ->
+        val cyc = (d.tones[2 * k] * n / GEN_SR).roundToInt().coerceAtLeast(1)
+        2.0 * PI * cyc / n
+    }
+    val out = FloatArray(n)
+    for (i in 0 until n) {
+        val w = rng.nextDouble() * 2.0 - 1.0
+        var v = 0.0
+        for (k in 0 until AN_BANDS) {
+            val g = d.gains[k]
+            if (g != 0.0) v += g * bands[k].process(w)
         }
+        for (k in 0 until nt) v += d.tones[2 * k + 1] * sin(tf[k] * i)
+        out[i] = v.toFloat()
     }
-    val cyc = FloatArray(CYCLE) { acc[it].toFloat() }
-    finish(cyc, 1f)
-    val sh = def.shaper
-    if (sh != null) {
-        for (i in 0 until CYCLE) cyc[i] = sh(cyc[i], m)
-        finish(cyc, 1f)
-    }
-    return cyc
+    return loopFade(finish(out))
 }
 
-private fun buildAnalog(def: AnalogDef): FloatArray {
-    val cycles = ArrayList<FloatArray>()
-    for (f in 0 until def.frames) {
-        val m = if (def.frames <= 1) 0f else f.toFloat() / (def.frames - 1)
-        cycles.add(synthCycle(def, m))
-    }
-    // Ping-pong 0..F-1..1: el loop vuelve al frame 0 sin salto.
-    val order = ArrayList<Int>()
-    for (f in 0 until def.frames) order.add(f)
-    for (f in def.frames - 2 downTo 1) order.add(f)
-    val out = FloatArray(order.size * CYCLE)
-    var o = 0
-    for (k in order) {
-        System.arraycopy(cycles[k], 0, out, o, CYCLE)
-        o += CYCLE
-    }
-    return finish(out, 0.92f, false)
-}
 
 // ═════════════════════════════════════════════════════════════════════════════
 //  BANK 1 · ATTACKS_KICK — seno con barrido + click HP + saturación
@@ -422,74 +377,74 @@ private class KickDef(
 )
 
 private val kickDefs: List<KickDef> = listOf(
-    KickDef("Thump", 260.0, 90.0, 6.0, 9.0, 30.0, 0.25, 2500.0, 1.2, 1.0),
-    KickDef("Punch", 420.0, 110.0, 4.0, 7.0, 24.0, 0.45, 3500.0, 0.8, 1.5),
-    KickDef("Knock", 330.0, 150.0, 3.0, 8.0, 22.0, 0.20, 1800.0, 2.0, 1.0),
-    KickDef("Tick", 900.0, 420.0, 2.0, 3.0, 10.0, 0.50, 6000.0, 0.5, 1.0),
-    KickDef("Pop", 650.0, 200.0, 3.0, 5.0, 14.0, 0.35, 4500.0, 0.7, 1.8),
-    KickDef("Snap Kick", 520.0, 160.0, 2.5, 6.0, 18.0, 0.70, 7000.0, 0.6, 2.0),
-    KickDef("Soft Beater", 200.0, 80.0, 7.0, 10.0, 38.0, 0.10, 1200.0, 3.0, 1.0),
-    KickDef("Deep Hit", 150.0, 55.0, 10.0, 14.0, 46.0, 0.15, 900.0, 2.5, 1.0),
-    KickDef("Clack", 1100.0, 500.0, 1.5, 2.5, 8.0, 0.80, 8000.0, 0.4, 1.0),
-    KickDef("Bonk", 360.0, 130.0, 5.0, 7.0, 20.0, 0.30, 2200.0, 1.0, 1.4),
-    KickDef("Dull Pulse", 180.0, 100.0, 4.0, 6.0, 16.0, 0.0, 0.0, 1.5, 1.0),
-    KickDef("Crack", 800.0, 250.0, 2.0, 4.0, 12.0, 0.90, 9000.0, 0.4, 2.5),
-    KickDef("Click Sub", 240.0, 60.0, 8.0, 12.0, 36.0, 0.50, 5000.0, 0.5, 1.2),
-    KickDef("Wood Hit", 480.0, 300.0, 3.0, 4.0, 14.0, 0.30, 3000.0, 0.8, 1.0),
-    KickDef("Mid Slap", 560.0, 180.0, 3.0, 6.0, 20.0, 0.50, 4000.0, 1.0, 1.6),
-    KickDef("Micro Blip", 700.0, 350.0, 1.2, 2.0, 5.0, 0.20, 3000.0, 0.3, 1.0),
+    KickDef("KikAtk_01", 260.0, 90.0, 6.0, 9.0, 30.0, 0.25, 2500.0, 1.2, 1.0),
+    KickDef("KikAtk_02", 420.0, 110.0, 4.0, 7.0, 24.0, 0.45, 3500.0, 0.8, 1.5),
+    KickDef("KikAtk_03", 330.0, 150.0, 3.0, 8.0, 22.0, 0.20, 1800.0, 2.0, 1.0),
+    KickDef("KikAtk_04", 900.0, 420.0, 2.0, 3.0, 10.0, 0.50, 6000.0, 0.5, 1.0),
+    KickDef("KikAtk_05", 650.0, 200.0, 3.0, 5.0, 14.0, 0.35, 4500.0, 0.7, 1.8),
+    KickDef("KikAtk_06", 520.0, 160.0, 2.5, 6.0, 18.0, 0.70, 7000.0, 0.6, 2.0),
+    KickDef("KikAtk_07", 200.0, 80.0, 7.0, 10.0, 38.0, 0.10, 1200.0, 3.0, 1.0),
+    KickDef("KikAtk_08", 150.0, 55.0, 10.0, 14.0, 46.0, 0.15, 900.0, 2.5, 1.0),
+    KickDef("KikAtk_09", 1100.0, 500.0, 1.5, 2.5, 8.0, 0.80, 8000.0, 0.4, 1.0),
+    KickDef("KikAtk_10", 360.0, 130.0, 5.0, 7.0, 20.0, 0.30, 2200.0, 1.0, 1.4),
+    KickDef("KikAtk_11", 180.0, 100.0, 4.0, 6.0, 16.0, 0.0, 0.0, 1.5, 1.0),
+    KickDef("KikAtk_12", 800.0, 250.0, 2.0, 4.0, 12.0, 0.90, 9000.0, 0.4, 2.5),
+    KickDef("KikAtk_13", 240.0, 60.0, 8.0, 12.0, 36.0, 0.50, 5000.0, 0.5, 1.2),
+    KickDef("KikAtk_14", 480.0, 300.0, 3.0, 4.0, 14.0, 0.30, 3000.0, 0.8, 1.0),
+    KickDef("KikAtk_15", 560.0, 180.0, 3.0, 6.0, 20.0, 0.50, 4000.0, 1.0, 1.6),
+    KickDef("KikAtk_16", 700.0, 350.0, 1.2, 2.0, 5.0, 0.20, 3000.0, 0.3, 1.0),
 )
 
 /** Ataques adicionales: mismo generador (seno con barrido + click HP), parámetros de frecuencia, duración y brillo propios. */
 private val kickExtraDefs: List<KickDef> = listOf(
-    KickDef("Thump 1", 215.3, 140.0, 4.85, 6.07, 19.4, 0.0, 0.0, 0.64, 1.03),
-    KickDef("Tick 1", 1415.8, 495.5, 1.24, 1.54, 4.94, 0.34, 3160.4, 1.76, 1.42),
-    KickDef("Thump 2", 231.5, 81.0, 2.9, 3.63, 11.6, 0.0, 0.0, 2.65, 1.0),
-    KickDef("Pop 1", 120.0, 60.0, 3.13, 3.92, 12.5, 0.27, 2072.1, 3.22, 1.34),
-    KickDef("Pop 2", 457.6, 160.2, 3.08, 3.85, 12.3, 0.19, 2327.8, 4.12, 1.23),
-    KickDef("Click 1", 1238.2, 672.9, 1.5, 1.87, 5.99, 0.62, 4187.6, 1.27, 1.78),
-    KickDef("Pop 3", 2417.1, 846.0, 3.38, 4.22, 13.5, 0.14, 2573.8, 4.8, 1.17),
-    KickDef("Pop 4", 2401.0, 840.3, 3.54, 4.43, 14.2, 0.13, 2640.2, 4.79, 1.16),
-    KickDef("Tick 2", 726.7, 254.4, 0.8, 0.86, 2.74, 0.07, 2220.8, 0.34, 1.08),
-    KickDef("Pop 5", 635.2, 222.3, 1.28, 1.6, 5.12, 0.4, 2543.8, 1.16, 1.5),
-    KickDef("Pop 6", 393.0, 137.5, 2.87, 3.59, 11.5, 0.0, 0.0, 3.96, 1.02),
-    KickDef("Pop 7", 463.0, 162.0, 3.18, 3.98, 12.7, 0.0, 0.0, 4.84, 1.02),
-    KickDef("Pop 8", 936.7, 327.8, 2.76, 3.44, 11.0, 0.0, 0.0, 0.79, 1.01),
-    KickDef("Pop 9", 2729.3, 955.3, 2.55, 3.19, 10.2, 0.23, 3444.7, 3.55, 1.28),
-    KickDef("Knock 1", 468.3, 163.9, 4.36, 5.45, 17.4, 0.06, 1500.0, 4.53, 1.07),
-    KickDef("Knock 2", 172.3, 60.3, 6.35, 7.94, 25.4, 0.09, 1500.0, 4.56, 1.11),
-    KickDef("Click 2", 441.4, 154.5, 2.65, 3.32, 10.6, 0.64, 9000.0, 0.49, 1.8),
-    KickDef("Knock 3", 120.0, 60.0, 4.59, 5.73, 18.3, 0.2, 1868.0, 5.17, 1.25),
-    KickDef("Tick 3", 979.8, 342.9, 0.8, 0.92, 2.95, 0.23, 2500.3, 1.62, 1.29),
-    KickDef("Thump 3", 156.1, 129.2, 5.04, 6.3, 20.2, 0.08, 1500.0, 4.2, 1.1),
-    KickDef("Click 3", 177.6, 123.8, 5.74, 7.17, 22.9, 0.73, 4902.7, 1.17, 1.91),
-    KickDef("Click 4", 403.7, 129.2, 6.42, 8.02, 25.7, 0.57, 3363.9, 5.36, 1.71),
-    KickDef("Knock 4", 156.1, 118.4, 7.53, 9.41, 30.1, 0.47, 4141.0, 5.92, 1.59),
-    KickDef("Knock 5", 586.8, 205.4, 4.23, 5.29, 16.9, 0.0, 0.0, 4.34, 1.02),
-    KickDef("Thump 4", 166.9, 60.0, 8.0, 14.4, 46.0, 0.0, 0.0, 8.0, 1.01),
-    KickDef("Pop 10", 855.9, 323.0, 2.32, 2.91, 9.3, 0.26, 2853.7, 2.15, 1.32),
-    KickDef("Knock 6", 172.3, 60.3, 6.56, 8.21, 26.3, 0.21, 1806.6, 8.0, 1.26),
-    KickDef("Click 5", 1184.3, 414.5, 0.99, 1.23, 3.95, 0.55, 9000.0, 0.31, 1.69),
-    KickDef("Click 6", 3999.8, 1399.9, 0.8, 0.8, 2.0, 0.88, 7184.7, 0.22, 2.11),
-    KickDef("Knock 7", 253.0, 220.7, 3.75, 4.69, 15.0, 0.19, 1974.4, 0.2, 1.23),
-    KickDef("Click 7", 2815.5, 985.4, 0.8, 0.8, 2.0, 0.7, 4600.1, 0.35, 1.88),
-    KickDef("Tick 4", 1017.4, 356.1, 1.03, 1.28, 4.1, 0.43, 2546.5, 1.06, 1.54),
-    KickDef("Tick 5", 990.5, 346.7, 1.11, 1.38, 4.42, 0.13, 2089.2, 1.14, 1.16),
-    KickDef("Click 8", 1286.6, 450.3, 0.98, 1.23, 3.92, 0.62, 5388.1, 0.71, 1.78),
-    KickDef("Click 9", 1184.3, 414.5, 1.42, 1.77, 5.67, 0.9, 9000.0, 1.66, 2.13),
-    KickDef("Click 10", 1351.2, 472.9, 1.29, 1.61, 5.15, 0.59, 3763.5, 0.8, 1.74),
-    KickDef("Tick 6", 120.0, 96.0, 0.8, 0.8, 2.09, 0.07, 1500.0, 0.63, 1.08),
-    KickDef("Click 11", 1755.0, 1082.0, 0.8, 0.85, 2.72, 0.85, 9000.0, 0.2, 2.06),
-    KickDef("Click 12", 3725.2, 436.0, 1.6, 2.01, 6.42, 0.9, 9000.0, 1.01, 2.4),
-    KickDef("Tick 7", 1437.3, 807.5, 0.86, 1.08, 3.45, 0.37, 3644.1, 1.41, 1.46),
-    KickDef("Tick 8", 1340.4, 469.2, 0.8, 0.93, 2.97, 0.12, 2563.7, 0.67, 1.15),
-    KickDef("Pop 11", 1550.4, 1006.7, 2.62, 3.27, 10.5, 0.36, 3194.8, 0.75, 1.45),
-    KickDef("Tick 9", 1512.7, 441.4, 1.16, 1.45, 4.63, 0.31, 4199.4, 0.87, 1.39),
-    KickDef("Pop 12", 753.7, 312.2, 2.53, 3.17, 10.1, 0.0, 0.0, 3.35, 1.05),
-    KickDef("Pop 13", 1938.0, 247.6, 2.91, 3.64, 11.7, 0.33, 3281.4, 4.99, 1.42),
-    KickDef("Thump 5", 538.3, 113.0, 1.88, 2.35, 7.53, 0.0, 0.0, 0.23, 1.03),
-    KickDef("Thump 6", 576.0, 242.2, 1.98, 2.48, 7.94, 0.0, 0.0, 2.34, 1.0),
-    KickDef("Tick 10", 732.1, 689.1, 1.01, 1.26, 4.04, 0.0, 0.0, 0.82, 1.03),
+    KickDef("KikAtk_17", 215.3, 140.0, 4.85, 6.07, 19.4, 0.0, 0.0, 0.64, 1.03),
+    KickDef("KikAtk_18", 1415.8, 495.5, 1.24, 1.54, 4.94, 0.34, 3160.4, 1.76, 1.42),
+    KickDef("KikAtk_19", 231.5, 81.0, 2.9, 3.63, 11.6, 0.0, 0.0, 2.65, 1.0),
+    KickDef("KikAtk_20", 120.0, 60.0, 3.13, 3.92, 12.5, 0.27, 2072.1, 3.22, 1.34),
+    KickDef("KikAtk_21", 457.6, 160.2, 3.08, 3.85, 12.3, 0.19, 2327.8, 4.12, 1.23),
+    KickDef("KikAtk_22", 1238.2, 672.9, 1.5, 1.87, 5.99, 0.62, 4187.6, 1.27, 1.78),
+    KickDef("KikAtk_23", 2417.1, 846.0, 3.38, 4.22, 13.5, 0.14, 2573.8, 4.8, 1.17),
+    KickDef("KikAtk_24", 2401.0, 840.3, 3.54, 4.43, 14.2, 0.13, 2640.2, 4.79, 1.16),
+    KickDef("KikAtk_25", 726.7, 254.4, 0.8, 0.86, 2.74, 0.07, 2220.8, 0.34, 1.08),
+    KickDef("KikAtk_26", 635.2, 222.3, 1.28, 1.6, 5.12, 0.4, 2543.8, 1.16, 1.5),
+    KickDef("KikAtk_27", 393.0, 137.5, 2.87, 3.59, 11.5, 0.0, 0.0, 3.96, 1.02),
+    KickDef("KikAtk_28", 463.0, 162.0, 3.18, 3.98, 12.7, 0.0, 0.0, 4.84, 1.02),
+    KickDef("KikAtk_29", 936.7, 327.8, 2.76, 3.44, 11.0, 0.0, 0.0, 0.79, 1.01),
+    KickDef("KikAtk_30", 2729.3, 955.3, 2.55, 3.19, 10.2, 0.23, 3444.7, 3.55, 1.28),
+    KickDef("KikAtk_31", 468.3, 163.9, 4.36, 5.45, 17.4, 0.06, 1500.0, 4.53, 1.07),
+    KickDef("KikAtk_32", 172.3, 60.3, 6.35, 7.94, 25.4, 0.09, 1500.0, 4.56, 1.11),
+    KickDef("KikAtk_33", 441.4, 154.5, 2.65, 3.32, 10.6, 0.64, 9000.0, 0.49, 1.8),
+    KickDef("KikAtk_34", 120.0, 60.0, 4.59, 5.73, 18.3, 0.2, 1868.0, 5.17, 1.25),
+    KickDef("KikAtk_35", 979.8, 342.9, 0.8, 0.92, 2.95, 0.23, 2500.3, 1.62, 1.29),
+    KickDef("KikAtk_36", 156.1, 129.2, 5.04, 6.3, 20.2, 0.08, 1500.0, 4.2, 1.1),
+    KickDef("KikAtk_37", 177.6, 123.8, 5.74, 7.17, 22.9, 0.73, 4902.7, 1.17, 1.91),
+    KickDef("KikAtk_38", 403.7, 129.2, 6.42, 8.02, 25.7, 0.57, 3363.9, 5.36, 1.71),
+    KickDef("KikAtk_39", 156.1, 118.4, 7.53, 9.41, 30.1, 0.47, 4141.0, 5.92, 1.59),
+    KickDef("KikAtk_40", 586.8, 205.4, 4.23, 5.29, 16.9, 0.0, 0.0, 4.34, 1.02),
+    KickDef("KikAtk_41", 166.9, 60.0, 8.0, 14.4, 46.0, 0.0, 0.0, 8.0, 1.01),
+    KickDef("KikAtk_42", 855.9, 323.0, 2.32, 2.91, 9.3, 0.26, 2853.7, 2.15, 1.32),
+    KickDef("KikAtk_43", 172.3, 60.3, 6.56, 8.21, 26.3, 0.21, 1806.6, 8.0, 1.26),
+    KickDef("KikAtk_44", 1184.3, 414.5, 0.99, 1.23, 3.95, 0.55, 9000.0, 0.31, 1.69),
+    KickDef("KikAtk_45", 3999.8, 1399.9, 0.8, 0.8, 2.0, 0.88, 7184.7, 0.22, 2.11),
+    KickDef("KikAtk_46", 253.0, 220.7, 3.75, 4.69, 15.0, 0.19, 1974.4, 0.2, 1.23),
+    KickDef("KikAtk_47", 2815.5, 985.4, 0.8, 0.8, 2.0, 0.7, 4600.1, 0.35, 1.88),
+    KickDef("KikAtk_48", 1017.4, 356.1, 1.03, 1.28, 4.1, 0.43, 2546.5, 1.06, 1.54),
+    KickDef("KikAtk_49", 990.5, 346.7, 1.11, 1.38, 4.42, 0.13, 2089.2, 1.14, 1.16),
+    KickDef("KikAtk_50", 1286.6, 450.3, 0.98, 1.23, 3.92, 0.62, 5388.1, 0.71, 1.78),
+    KickDef("KikAtk_51", 1184.3, 414.5, 1.42, 1.77, 5.67, 0.9, 9000.0, 1.66, 2.13),
+    KickDef("KikAtk_52", 1351.2, 472.9, 1.29, 1.61, 5.15, 0.59, 3763.5, 0.8, 1.74),
+    KickDef("KikAtk_53", 120.0, 96.0, 0.8, 0.8, 2.09, 0.07, 1500.0, 0.63, 1.08),
+    KickDef("KikAtk_54", 1755.0, 1082.0, 0.8, 0.85, 2.72, 0.85, 9000.0, 0.2, 2.06),
+    KickDef("KikAtk_55", 3725.2, 436.0, 1.6, 2.01, 6.42, 0.9, 9000.0, 1.01, 2.4),
+    KickDef("KikAtk_56", 1437.3, 807.5, 0.86, 1.08, 3.45, 0.37, 3644.1, 1.41, 1.46),
+    KickDef("KikAtk_57", 1340.4, 469.2, 0.8, 0.93, 2.97, 0.12, 2563.7, 0.67, 1.15),
+    KickDef("KikAtk_58", 1550.4, 1006.7, 2.62, 3.27, 10.5, 0.36, 3194.8, 0.75, 1.45),
+    KickDef("KikAtk_59", 1512.7, 441.4, 1.16, 1.45, 4.63, 0.31, 4199.4, 0.87, 1.39),
+    KickDef("KikAtk_60", 753.7, 312.2, 2.53, 3.17, 10.1, 0.0, 0.0, 3.35, 1.05),
+    KickDef("KikAtk_61", 1938.0, 247.6, 2.91, 3.64, 11.7, 0.33, 3281.4, 4.99, 1.42),
+    KickDef("KikAtk_62", 538.3, 113.0, 1.88, 2.35, 7.53, 0.0, 0.0, 0.23, 1.03),
+    KickDef("KikAtk_63", 576.0, 242.2, 1.98, 2.48, 7.94, 0.0, 0.0, 2.34, 1.0),
+    KickDef("KikAtk_64", 732.1, 689.1, 1.01, 1.26, 4.04, 0.0, 0.0, 0.82, 1.03),
 )
 
 private fun synthKick(d: KickDef, seed: Int): FloatArray {
@@ -515,8 +470,8 @@ private fun synthKick(d: KickDef, seed: Int): FloatArray {
 // ═════════════════════════════════════════════════════════════════════════════
 
 private val MISC_NAMES = listOf(
-    "Hat Closed", "Hat Open", "Hat Slice", "Snare", "Rim", "Clap", "Snap", "Shaker",
-    "Metal Tick", "Glass Tap", "Wood Mute", "Strum", "Elastic", "Tom", "Kick Trans", "Slice Noise",
+    "icon_hat a", "icon_hat b", "HatSlice1", "icon_snare b", "icon_snare rim", "Claps LR 2", "snap 2", "shaker oats 2",
+    "TransPerc3", "icon_snare_rim b", "gtr mute 2", "Strum2", "Strum3", "icon_tom fl", "icon_kick a", "Slice_1",
 )
 
 private fun synthMisc(kind: Int, seed: Int): FloatArray {
@@ -687,44 +642,44 @@ private class PercDef(
 )
 
 private val percDefs: List<PercDef> = listOf(
-    PercDef("Clap Wide 1", 902.3, 1.6, 1, 0.0, 1.0, 0, 0.0, 2425.6, 0.88, 71.3, 0.0, 0.0, 0.0, 1.0, 71.3, 1.0),
-    PercDef("Glass Lid 1", 151.8, 0.2, 1, 0.0, 1.0, 0, 900.0, 4907.6, 1.01, 7.03, 0.0, 0.0, 0.0, 1.0, 7.03, 1.0),
-    PercDef("Glass Lid 2", 25.8, 0.2, 1, 0.0, 1.0, 0, 900.0, 3251.4, 1.24, 2.86, 0.0, 0.0, 0.0, 1.0, 2.86, 1.0),
-    PercDef("Glass Lid 3", 25.8, 0.2, 1, 0.0, 1.0, 0, 900.0, 4393.7, 1.4, 2.86, 0.0, 0.0, 0.0, 1.0, 2.86, 1.0),
-    PercDef("Glass Lid 4", 226.3, 0.2, 1, 0.0, 0.5, 0, 0.0, 970.6, 1.39, 21.6, 1.16, 934.0, 934.0, 1.0, 30.2, 1.0),
-    PercDef("Glass Lid 5", 648.3, 0.2, 1, 0.0, 0.5, 0, 900.0, 2547.8, 1.29, 49.7, 0.92, 2815.5, 2815.5, 1.0, 69.6, 1.0),
-    PercDef("Kick Mini 1", 27.0, 0.2, 1, 0.0, 0.15, 0, 2500.0, 0.0, 1.0, 3.0, 1.0, 366.1, 183.0, 5.0, 10.4, 1.4),
-    PercDef("Kick Mini 2", 60.5, 16.0, 1, 0.0, 0.15, 0, 2500.0, 0.0, 1.0, 3.0, 1.0, 306.8, 153.4, 5.0, 6.94, 1.4),
-    PercDef("Strum 1", 31.3, 7.18, 2, 14.0, 0.5, 0, 0.0, 3267.3, 0.45, 4.34, 0.7, 165.5, 110.4, 8.0, 4.34, 1.0),
-    PercDef("Trans Perc 1", 175.0, 0.2, 1, 0.0, 1.0, 0, 0.0, 1824.6, 0.91, 10.4, 0.0, 0.0, 0.0, 1.0, 10.4, 1.0),
-    PercDef("Trans Perc 2", 174.8, 0.2, 1, 0.0, 1.0, 0, 0.0, 2493.9, 1.0, 12.1, 0.0, 0.0, 0.0, 1.0, 12.1, 1.0),
-    PercDef("Hat Cut 1", 126.0, 4.79, 2, 18.0, 1.0, 0, 5500.0, 9090.2, 1.4, 29.5, 0.0, 0.0, 0.0, 1.0, 29.5, 1.0),
-    PercDef("Hat Cut 2", 125.6, 3.99, 2, 18.0, 1.0, 0, 5500.0, 8496.8, 1.19, 34.7, 0.0, 0.0, 0.0, 1.0, 34.7, 1.0),
-    PercDef("Low Cut 1", 123.6, 0.8, 1, 0.0, 0.15, 0, 2500.0, 0.0, 1.0, 3.0, 1.0, 516.8, 258.4, 14.0, 27.8, 1.4),
-    PercDef("Low Cut 2", 225.5, 2.39, 1, 0.0, 0.15, 0, 2500.0, 0.0, 1.0, 3.0, 1.0, 414.5, 207.3, 14.0, 81.6, 1.4),
-    PercDef("Low Cut 3", 245.0, 3.19, 1, 0.0, 0.15, 0, 2500.0, 0.0, 1.0, 3.0, 1.0, 468.3, 234.2, 14.0, 49.9, 1.4),
-    PercDef("Elastic 1", 36.5, 0.8, 1, 0.0, 0.15, 0, 2500.0, 0.0, 1.0, 3.0, 1.0, 344.5, 172.3, 5.0, 6.07, 1.4),
-    PercDef("Elastic 2", 20.0, 0.2, 1, 0.0, 0.15, 0, 2500.0, 0.0, 1.0, 3.0, 1.0, 209.9, 105.0, 5.0, 4.0, 1.4),
-    PercDef("String Mute 1", 35.6, 0.2, 1, 0.0, 0.15, 0, 2500.0, 0.0, 1.0, 3.0, 1.0, 506.0, 253.0, 5.0, 10.4, 1.4),
-    PercDef("String Smack 1", 38.4, 0.2, 1, 0.0, 1.0, 0, 900.0, 5651.9, 1.34, 10.4, 0.0, 0.0, 0.0, 1.0, 10.4, 1.0),
-    PercDef("String Smack 2", 20.0, 0.2, 1, 0.0, 1.0, 0, 5500.0, 8827.3, 1.16, 4.34, 0.0, 0.0, 0.0, 1.0, 4.34, 1.0),
-    PercDef("Hat Wide 1", 523.4, 3.19, 1, 0.0, 1.0, 0, 5500.0, 8001.0, 0.95, 43.4, 0.0, 0.0, 0.0, 1.0, 43.4, 1.0),
-    PercDef("Hat Wide 2", 545.3, 3.19, 1, 0.0, 1.0, 0, 5500.0, 9035.3, 1.19, 42.5, 0.0, 0.0, 0.0, 1.0, 42.5, 1.0),
-    PercDef("Kick Long 1", 1200.0, 2.39, 1, 0.0, 0.15, 0, 2500.0, 0.0, 1.0, 3.0, 1.0, 86.1, 43.1, 14.0, 108.0, 1.4),
-    PercDef("Kick Long 2", 927.4, 2.39, 1, 0.0, 0.15, 0, 2500.0, 0.0, 1.0, 3.0, 1.0, 91.5, 45.8, 14.0, 92.0, 1.4),
-    PercDef("Kick Long 3", 1147.2, 2.39, 1, 0.0, 0.15, 0, 2500.0, 0.0, 1.0, 3.0, 1.0, 86.1, 43.1, 14.0, 42.1, 1.4),
-    PercDef("Snare Long 1", 1200.0, 7.98, 1, 0.0, 0.5, 0, 0.0, 1081.2, 0.45, 65.1, 0.7, 246.3, 164.2, 8.0, 65.1, 1.0),
-    PercDef("Snare Long 2", 69.2, 1.6, 1, 0.0, 1.0, 0, 0.0, 1311.5, 0.45, 13.0, 0.0, 0.0, 0.0, 1.0, 13.0, 1.0),
-    PercDef("Tom Long 1", 1200.0, 0.8, 1, 0.0, 0.15, 0, 2500.0, 0.0, 1.0, 3.0, 1.0, 123.8, 61.9, 14.0, 245.1, 1.4),
-    PercDef("Kick Tr 1", 29.2, 3.99, 1, 0.0, 0.15, 0, 2500.0, 0.0, 1.0, 3.0, 1.0, 253.0, 126.5, 5.0, 6.94, 1.4),
-    PercDef("Kick Tr 2", 160.9, 23.1, 1, 0.0, 0.15, 0, 2500.0, 0.0, 1.0, 3.0, 1.0, 76.0, 38.0, 14.0, 38.2, 1.4),
-    PercDef("Kick Tr 3", 33.3, 0.8, 1, 0.0, 0.15, 0, 2500.0, 0.0, 1.0, 3.0, 1.0, 140.0, 70.0, 5.0, 6.94, 1.4),
-    PercDef("Kick Tr 4", 248.9, 0.8, 1, 0.0, 0.15, 0, 2500.0, 0.0, 1.0, 3.0, 1.0, 86.1, 43.1, 14.0, 29.5, 1.4),
-    PercDef("Metal Tick 1", 128.8, 0.2, 1, 0.0, 1.0, 0, 0.0, 2019.9, 0.45, 10.2, 0.0, 0.0, 0.0, 1.0, 10.2, 1.0),
-    PercDef("Metal Tick 2", 103.1, 0.2, 1, 0.0, 1.0, 0, 900.0, 4098.1, 0.81, 8.33, 0.0, 0.0, 0.0, 1.0, 8.33, 1.0),
-    PercDef("Shaker Oat 1", 240.5, 16.8, 1, 0.0, 1.0, 0, 5500.0, 8108.1, 1.37, 25.5, 0.0, 0.0, 0.0, 1.0, 25.5, 1.0),
-    PercDef("Shaker Rice 1", 513.7, 27.9, 6, 12.0, 1.0, 0, 5500.0, 7441.8, 1.25, 27.8, 0.0, 0.0, 0.0, 1.0, 27.8, 1.0),
-    PercDef("Snap 1", 181.8, 0.2, 1, 0.0, 0.5, 0, 0.0, 1319.3, 0.45, 10.4, 0.7, 278.6, 185.7, 8.0, 10.4, 1.0),
+    PercDef("Claps LR 1", 902.3, 1.6, 1, 0.0, 1.0, 0, 0.0, 2425.6, 0.88, 71.3, 0.0, 0.0, 0.0, 1.0, 71.3, 1.0),
+    PercDef("GlassLid 1", 151.8, 0.2, 1, 0.0, 1.0, 0, 900.0, 4907.6, 1.01, 7.03, 0.0, 0.0, 0.0, 1.0, 7.03, 1.0),
+    PercDef("GlassLid 2", 25.8, 0.2, 1, 0.0, 1.0, 0, 900.0, 3251.4, 1.24, 2.86, 0.0, 0.0, 0.0, 1.0, 2.86, 1.0),
+    PercDef("GlassLid 3", 25.8, 0.2, 1, 0.0, 1.0, 0, 900.0, 4393.7, 1.4, 2.86, 0.0, 0.0, 0.0, 1.0, 2.86, 1.0),
+    PercDef("GlassLid 4", 226.3, 0.2, 1, 0.0, 0.5, 0, 0.0, 970.6, 1.39, 21.6, 1.16, 934.0, 934.0, 1.0, 30.2, 1.0),
+    PercDef("GlassLid 5", 648.3, 0.2, 1, 0.0, 0.5, 0, 900.0, 2547.8, 1.29, 49.7, 0.92, 2815.5, 2815.5, 1.0, 69.6, 1.0),
+    PercDef("Kick XF Small 1", 27.0, 0.2, 1, 0.0, 0.15, 0, 2500.0, 0.0, 1.0, 3.0, 1.0, 366.1, 183.0, 5.0, 10.4, 1.4),
+    PercDef("Kick XF Small 2", 60.5, 16.0, 1, 0.0, 0.15, 0, 2500.0, 0.0, 1.0, 3.0, 1.0, 306.8, 153.4, 5.0, 6.94, 1.4),
+    PercDef("Strum1", 31.3, 7.18, 2, 14.0, 0.5, 0, 0.0, 3267.3, 0.45, 4.34, 0.7, 165.5, 110.4, 8.0, 4.34, 1.0),
+    PercDef("TransPerc1", 175.0, 0.2, 1, 0.0, 1.0, 0, 0.0, 1824.6, 0.91, 10.4, 0.0, 0.0, 0.0, 1.0, 10.4, 1.0),
+    PercDef("TransPerc2", 174.8, 0.2, 1, 0.0, 1.0, 0, 0.0, 2493.9, 1.0, 12.1, 0.0, 0.0, 0.0, 1.0, 12.1, 1.0),
+    PercDef("HatSlice2", 126.0, 4.79, 2, 18.0, 1.0, 0, 5500.0, 9090.2, 1.4, 29.5, 0.0, 0.0, 0.0, 1.0, 29.5, 1.0),
+    PercDef("HatSlice3", 125.6, 3.99, 2, 18.0, 1.0, 0, 5500.0, 8496.8, 1.19, 34.7, 0.0, 0.0, 0.0, 1.0, 34.7, 1.0),
+    PercDef("Kick XF Small 3", 123.6, 0.8, 1, 0.0, 0.15, 0, 2500.0, 0.0, 1.0, 3.0, 1.0, 516.8, 258.4, 14.0, 27.8, 1.4),
+    PercDef("Kick XF Small 4", 225.5, 2.39, 1, 0.0, 0.15, 0, 2500.0, 0.0, 1.0, 3.0, 1.0, 414.5, 207.3, 14.0, 81.6, 1.4),
+    PercDef("Kick XF Small 5", 245.0, 3.19, 1, 0.0, 0.15, 0, 2500.0, 0.0, 1.0, 3.0, 1.0, 468.3, 234.2, 14.0, 49.9, 1.4),
+    PercDef("elastic 1", 36.5, 0.8, 1, 0.0, 0.15, 0, 2500.0, 0.0, 1.0, 3.0, 1.0, 344.5, 172.3, 5.0, 6.07, 1.4),
+    PercDef("elastic 2", 20.0, 0.2, 1, 0.0, 0.15, 0, 2500.0, 0.0, 1.0, 3.0, 1.0, 209.9, 105.0, 5.0, 4.0, 1.4),
+    PercDef("gtr mute 1", 35.6, 0.2, 1, 0.0, 0.15, 0, 2500.0, 0.0, 1.0, 3.0, 1.0, 506.0, 253.0, 5.0, 10.4, 1.4),
+    PercDef("guitarsmack 1", 38.4, 0.2, 1, 0.0, 1.0, 0, 900.0, 5651.9, 1.34, 10.4, 0.0, 0.0, 0.0, 1.0, 10.4, 1.0),
+    PercDef("guitarsmack 2", 20.0, 0.2, 1, 0.0, 1.0, 0, 5500.0, 8827.3, 1.16, 4.34, 0.0, 0.0, 0.0, 1.0, 4.34, 1.0),
+    PercDef("HatSlice4", 523.4, 3.19, 1, 0.0, 1.0, 0, 5500.0, 8001.0, 0.95, 43.4, 0.0, 0.0, 0.0, 1.0, 43.4, 1.0),
+    PercDef("Slice_3", 545.3, 3.19, 1, 0.0, 1.0, 0, 5500.0, 9035.3, 1.19, 42.5, 0.0, 0.0, 0.0, 1.0, 42.5, 1.0),
+    PercDef("kick trans 5", 1200.0, 2.39, 1, 0.0, 0.15, 0, 2500.0, 0.0, 1.0, 3.0, 1.0, 86.1, 43.1, 14.0, 108.0, 1.4),
+    PercDef("kick trans 6", 927.4, 2.39, 1, 0.0, 0.15, 0, 2500.0, 0.0, 1.0, 3.0, 1.0, 91.5, 45.8, 14.0, 92.0, 1.4),
+    PercDef("icon_kick b", 1147.2, 2.39, 1, 0.0, 0.15, 0, 2500.0, 0.0, 1.0, 3.0, 1.0, 86.1, 43.1, 14.0, 42.1, 1.4),
+    PercDef("icon_kick d", 1200.0, 7.98, 1, 0.0, 0.5, 0, 0.0, 1081.2, 0.45, 65.1, 0.7, 246.3, 164.2, 8.0, 65.1, 1.0),
+    PercDef("Slice_2", 69.2, 1.6, 1, 0.0, 1.0, 0, 0.0, 1311.5, 0.45, 13.0, 0.0, 0.0, 0.0, 1.0, 13.0, 1.0),
+    PercDef("icon_kick c", 1200.0, 0.8, 1, 0.0, 0.15, 0, 2500.0, 0.0, 1.0, 3.0, 1.0, 123.8, 61.9, 14.0, 245.1, 1.4),
+    PercDef("kick trans 1", 29.2, 3.99, 1, 0.0, 0.15, 0, 2500.0, 0.0, 1.0, 3.0, 1.0, 253.0, 126.5, 5.0, 6.94, 1.4),
+    PercDef("kick trans 2", 160.9, 23.1, 1, 0.0, 0.15, 0, 2500.0, 0.0, 1.0, 3.0, 1.0, 76.0, 38.0, 14.0, 38.2, 1.4),
+    PercDef("kick trans 3", 33.3, 0.8, 1, 0.0, 0.15, 0, 2500.0, 0.0, 1.0, 3.0, 1.0, 140.0, 70.0, 5.0, 6.94, 1.4),
+    PercDef("kick trans 4", 248.9, 0.8, 1, 0.0, 0.15, 0, 2500.0, 0.0, 1.0, 3.0, 1.0, 86.1, 43.1, 14.0, 29.5, 1.4),
+    PercDef("metal tick 1", 128.8, 0.2, 1, 0.0, 1.0, 0, 0.0, 2019.9, 0.45, 10.2, 0.0, 0.0, 0.0, 1.0, 10.2, 1.0),
+    PercDef("metal tick 2", 103.1, 0.2, 1, 0.0, 1.0, 0, 900.0, 4098.1, 0.81, 8.33, 0.0, 0.0, 0.0, 1.0, 8.33, 1.0),
+    PercDef("shaker oats 1", 240.5, 16.8, 1, 0.0, 1.0, 0, 5500.0, 8108.1, 1.37, 25.5, 0.0, 0.0, 0.0, 1.0, 25.5, 1.0),
+    PercDef("shaker rice", 513.7, 27.9, 6, 12.0, 1.0, 0, 5500.0, 7441.8, 1.25, 27.8, 0.0, 0.0, 0.0, 1.0, 27.8, 1.0),
+    PercDef("snap 1", 181.8, 0.2, 1, 0.0, 0.5, 0, 0.0, 1319.3, 0.45, 10.4, 0.7, 278.6, 185.7, 8.0, 10.4, 1.0),
 )
 
 private fun synthPerc(d: PercDef, seed: Int): FloatArray {
@@ -770,8 +725,8 @@ private fun synthPerc(d: PercDef, seed: Int): FloatArray {
 // ═════════════════════════════════════════════════════════════════════════════
 
 private val ORGANIC_NAMES = listOf(
-    "Air White", "Air Pink", "Air Brown", "Breath", "Shush", "S Sibilant", "Air Can", "Hum 60",
-    "Hum 50", "Wind Chimes", "Paper Bag", "Squeak", "Cymbal Bleed", "Rain Grains", "Whisper", "Tape Loop",
+    "Air Can 1", "Air Can 2", "Air Can 3", "H-Breath", "Shush 1", "S-Sound", "Air Can 4", "AC hum1",
+    "AC hum2", "WindChimes", "Paper Bag", "Squeeky", "CymMicBleed", "Air Can 5", "Shush 2", "CymLoop",
 )
 
 private fun texture(
@@ -921,8 +876,7 @@ private const val USER_BANK = 4
 private class BuiltIn(val bank: Int, val name: String, val gen: () -> FloatArray)
 
 private val builtIns: List<BuiltIn> = buildList {
-    analogDefs.forEach { d -> add(BuiltIn(0, d.name) { buildAnalog(d) }) }
-    analogExtraDefs.forEach { d -> add(BuiltIn(0, d.name) { buildAnalog(d) }) }
+    analogDefs.forEachIndexed { i, d -> add(BuiltIn(0, d.name) { synthAnalogNoise(d, 1001 + i) }) }
     kickDefs.forEachIndexed { i, d -> add(BuiltIn(1, d.name) { synthKick(d, 101 + i) }) }
     kickExtraDefs.forEachIndexed { i, d -> add(BuiltIn(1, d.name) { synthKick(d, 601 + i) }) }
     MISC_NAMES.forEachIndexed { i, nm -> add(BuiltIn(2, nm) { synthMisc(i, 211 + i) }) }
